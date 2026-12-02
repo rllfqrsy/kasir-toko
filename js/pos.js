@@ -319,7 +319,7 @@ const POS = {
     // Render dense rows
     tbody.innerHTML = products.map((p, idx) => {
       const isSelected = idx === this.selectedRowIndex ? 'table-row-selected' : '';
-      const stockBadge = this.getStockBadge(p.stock, p.minStock);
+      const stockBadge = this.getStockBadge(p.stock, p.minStock, p.wholesaleStock, p.wholesaleUnitQty, p.unit);
       const identityCode = p.barcode ? `<span class="badge-barcode" title="Barcode: ${p.barcode}">𝄃𝄃 ${p.barcode}</span>` : 
         `<span class="badge-code" title="Kode Internal: ${p.code}">🏷️ ${p.code}</span>`;
 
@@ -337,7 +337,12 @@ const POS = {
             </div>
           </td>
           <td class="col-category text-muted">${App.escapeHtml(p.category || 'Umum')}</td>
-          <td class="col-price font-semibold text-emerald">${App.formatRupiah(p.sellPrice)}</td>
+          <td class="col-price font-semibold text-emerald">
+            <div>${App.formatRupiah(p.sellPrice)} / ${App.escapeHtml(p.unit || 'Pcs')}</div>
+            ${Number(p.wholesaleSellPrice) > 0
+              ? `<div class="text-xs text-muted">Grosir ${App.formatRupiah(p.wholesaleSellPrice)} / ${App.escapeHtml(p.wholesaleUnit || 'Grosir')} (min ${Number(p.wholesaleMinQty) || 1})</div>`
+              : ''}
+          </td>
           <td class="col-stock">${stockBadge}</td>
           <td class="col-action text-right">
             <button type="button" class="btn-table-add" onclick="event.stopPropagation(); POS.addProductToCart(${p.id})">
@@ -349,13 +354,29 @@ const POS = {
     }).join('');
   },
 
-  getStockBadge(stock, minStock = 5) {
+  getStockBadge(stock, minStock = 5, wholesaleStock = 0, wholesaleUnitQty = 1, unit = 'Pcs') {
     if (stock <= 0) {
+      if (Number(wholesaleStock) > 0) {
+        const available = Number(wholesaleStock) * Math.max(1, Number(wholesaleUnitQty) || 1);
+        return `<span class="stock-badge stock-warning">Isi otomatis dari grosir (${available} ${App.escapeHtml(unit)})</span>`;
+      }
       return `<span class="stock-badge stock-empty">Habis (0)</span>`;
     } else if (stock <= minStock) {
       return `<span class="stock-badge stock-warning">${stock} (Menipis)</span>`;
     }
     return `<span class="stock-badge stock-safe">${stock}</span>`;
+  },
+
+  getItemPriceDescription(item) {
+    const parts = [];
+    if (Number(item.wholesalePackages) > 0) {
+      parts.push(`${item.wholesalePackages} ${App.escapeHtml(item.wholesaleUnit || 'Grosir')} × ${App.formatRupiah(item.wholesaleSellPrice)}`);
+    }
+    if (Number(item.retailQty) > 0) {
+      parts.push(`${item.retailQty} ${App.escapeHtml(item.unit || 'Pcs')} × ${App.formatRupiah(item.sellPrice)}`);
+    }
+    if (parts.length > 0) return parts.join(' + ');
+    return `${item.qty} ${App.escapeHtml(item.unit || 'Pcs')} × ${App.formatRupiah(item.sellPrice)}`;
   },
 
   selectAndAddRow(idx) {
@@ -456,7 +477,10 @@ const POS = {
           </div>
           <div class="cart-item-body">
             <div class="cart-item-price text-muted">
-              ${App.formatRupiah(item.sellPrice)} / ${item.unit}
+              ${this.getItemPriceDescription(item)}
+              ${item.wholesaleSellPrice > 0
+                ? `<div class="text-xs">Harga grosir otomatis mulai ${item.wholesaleMinQty} ${App.escapeHtml(item.wholesaleUnit || 'Grosir')}</div>`
+                : ''}
             </div>
             <div class="cart-qty-control">
               <button type="button" class="qty-btn" onclick="State.updateCartQty(${item.productId}, ${item.qty - 1})">-</button>
@@ -783,7 +807,7 @@ const POS = {
       <div class="receipt-item-row">
         <div class="receipt-item-name font-medium">${App.escapeHtml(it.name)}</div>
         <div class="receipt-item-details">
-          <span>${it.qty} x ${App.formatRupiah(it.sellPrice)}</span>
+          <span>${this.getItemPriceDescription(it)}</span>
           <span class="font-medium">${App.formatRupiah(it.subtotal)}</span>
         </div>
       </div>

@@ -122,11 +122,42 @@ const State = {
   },
 
   // Cart operations
+  getSaleableStock(product) {
+    const retailStock = Math.max(0, Number(product.stock) || 0);
+    const wholesaleStock = Math.max(0, Number(product.wholesaleStock) || 0);
+    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
+    return retailStock + (wholesaleStock * unitsPerWholesale);
+  },
+
+  updateItemPricing(item, product) {
+    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
+    const minimumWholesalePackages = Math.max(1, Math.floor(Number(product.wholesaleMinQty) || 1));
+    const wholesalePrice = Math.max(0, Number(product.wholesaleSellPrice) || 0);
+    const eligiblePackages = Math.floor(item.qty / unitsPerWholesale);
+    const wholesalePackages = wholesalePrice > 0 && eligiblePackages >= minimumWholesalePackages
+      ? eligiblePackages
+      : 0;
+    const retailQty = item.qty - (wholesalePackages * unitsPerWholesale);
+    const retailPrice = Math.max(0, Number(product.sellPrice) || 0);
+
+    item.sellPrice = retailPrice;
+    item.wholesaleSellPrice = wholesalePrice;
+    item.wholesaleMinQty = minimumWholesalePackages;
+    item.wholesaleUnit = product.wholesaleUnit || 'Grosir';
+    item.wholesaleUnitQty = unitsPerWholesale;
+    item.wholesalePackages = wholesalePackages;
+    item.retailQty = retailQty;
+    item.wholesaleSubtotal = wholesalePackages * wholesalePrice;
+    item.retailSubtotal = retailQty * retailPrice;
+    item.baseSubtotal = item.wholesaleSubtotal + item.retailSubtotal;
+    item.subtotal = Math.max(0, item.baseSubtotal - (Number(item.discount) || 0));
+  },
+
   addToCart(product, qty = 1) {
     qty = Math.floor(Number(qty) || 0);
     if (qty <= 0) return false;
 
-    const availableStock = Math.max(0, Number(product.stock) || 0);
+    const availableStock = this.getSaleableStock(product);
     if (availableStock <= 0) {
       if (window.App && App.showToast) {
         App.showToast(`Stok ${product.name} sudah habis!`, 'error');
@@ -147,8 +178,7 @@ const State = {
       }
       item.qty = requestedQty;
       item.maxStock = availableStock;
-      item.subtotal =
-        (item.sellPrice * item.qty) - (item.discount || 0);
+      this.updateItemPricing(item, product);
     } else {
       if (qty > availableStock) {
         if (window.App && App.showToast) {
@@ -156,7 +186,7 @@ const State = {
         }
         return false;
       }
-      this.cart.push({
+      const item = {
         productId: product.id,
         barcode: product.barcode || '',
         code: product.code || '',
@@ -166,9 +196,10 @@ const State = {
         sellPrice: product.sellPrice || 0,
         qty: qty,
         discount: 0,
-        subtotal: product.sellPrice * qty,
         maxStock: availableStock
-      });
+      };
+      this.updateItemPricing(item, product);
+      this.cart.push(item);
     }
 
     this.playSound('beep');
@@ -186,7 +217,7 @@ const State = {
     } else {
       const product = this.products.find(p => p.id === productId);
       const availableStock = product
-        ? Math.max(0, Number(product.stock) || 0)
+        ? this.getSaleableStock(product)
         : Math.max(0, Number(item.maxStock) || 0);
       item.qty = Math.min(Math.floor(newQty), availableStock);
       if (item.qty <= 0) {
@@ -197,7 +228,7 @@ const State = {
         App.showToast(`Jumlah dibatasi sampai stok tersedia (${availableStock})!`, 'warning');
       }
       item.maxStock = availableStock;
-      item.subtotal = (item.sellPrice * item.qty) - (item.discount || 0);
+      if (product) this.updateItemPricing(item, product);
       this.emit('cartUpdated', this.cart);
     }
   },
@@ -206,7 +237,7 @@ const State = {
     const item = this.cart.find(it => it.productId === productId);
     if (!item) return;
     item.discount = Math.max(0, Number(discount) || 0);
-    item.subtotal = Math.max(0, (item.sellPrice * item.qty) - item.discount);
+    item.subtotal = Math.max(0, (Number(item.baseSubtotal) || 0) - item.discount);
     this.emit('cartUpdated', this.cart);
   },
 
@@ -259,17 +290,13 @@ const State = {
     this.cart = restored.cart.map(item => {
       const product = this.products.find(p => p.id === item.productId);
       const availableStock = product
-        ? Math.max(0, Number(product.stock) || 0)
+        ? this.getSaleableStock(product)
         : Math.max(0, Number(item.maxStock) || 0);
       const qty = Math.min(Math.max(0, Number(item.qty) || 0), availableStock);
-      return qty > 0
-        ? {
-            ...item,
-            qty,
-            maxStock: availableStock,
-            subtotal: Math.max(0, (item.sellPrice * qty) - (item.discount || 0))
-          }
-        : null;
+      if (qty <= 0) return null;
+      const restoredItem = { ...item, qty, maxStock: availableStock };
+      if (product) this.updateItemPricing(restoredItem, product);
+      return restoredItem;
     }).filter(Boolean);
     this.cartDiscount = restored.discount;
     this.emit('cartUpdated', this.cart);

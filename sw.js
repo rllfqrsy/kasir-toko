@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kelontong-pos-v19';
+const CACHE_NAME = 'kelontong-pos-v21';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const ASSETS_TO_CACHE = [
   './vendor/xlsx.full.min.js',
   './icons/icon.svg',
   './js/db.js',
+  './js/supabase-sync.js',
   './js/state.js',
   './js/printer.js',
   './js/pos.js',

@@ -630,8 +630,18 @@ const PrinterService = {
     tx.items.forEach(it => {
       // Line 1: Item Name (up to full width)
       data.push(it.name + '\n');
-      // Line 2: Qty x Price on left, Subtotal on right
-      const qtyPrice = `${it.qty} x ${App.formatRupiah(it.sellPrice)}`;
+      const wholesalePackages = Number(it.wholesalePackages) || 0;
+      const retailQty = it.retailQty === undefined ? Number(it.qty) || 0 : Number(it.retailQty) || 0;
+      const priceParts = [];
+      if (wholesalePackages > 0) {
+        priceParts.push(`${wholesalePackages} ${it.wholesaleUnit || 'Grosir'} x ${App.formatRupiah(it.wholesaleSellPrice)}`);
+      }
+      if (retailQty > 0) {
+        priceParts.push(`${retailQty} ${it.unit || 'Pcs'} x ${App.formatRupiah(it.sellPrice)}`);
+      }
+      const qtyPrice = priceParts.length > 0
+        ? priceParts.join(' + ')
+        : `${it.qty} x ${App.formatRupiah(it.sellPrice)}`;
       const subtotal = App.formatRupiah(it.subtotal);
       data.push(padLine('  ' + qtyPrice, subtotal) + '\n');
     });

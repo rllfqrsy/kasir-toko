@@ -82,6 +82,48 @@ const DB = {
     return this._db;
   },
 
+  async queueProductSync(products, deletedSyncIds = []) {
+    if (typeof SupabaseSync === 'undefined' || !SupabaseSync.isConfigured()) return;
+    const updatedProducts = products.filter(Boolean);
+    let needsPersist = false;
+    updatedProducts.forEach(product => {
+      if (!product.syncId) {
+        product.syncId = SupabaseSync.createId();
+        needsPersist = true;
+      }
+    });
+    if (needsPersist) {
+      try {
+        const db = await this.getDB();
+        const existingProducts = await this.getAllProducts();
+        const existingBySyncId = new Map(existingProducts.filter(product => product.syncId).map(product => [product.syncId, product]));
+        updatedProducts.forEach(product => {
+          if (product.id === undefined && existingBySyncId.has(product.syncId)) {
+            product.id = existingBySyncId.get(product.syncId).id;
+          }
+        });
+        const tx = db.transaction('products', 'readwrite');
+        const store = tx.objectStore('products');
+        updatedProducts.filter(product => product.id !== undefined).forEach(product => store.put(product));
+        await new Promise((resolve, reject) => {
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Gagal menyimpan ID sinkronisasi produk.'));
+        });
+      } catch (error) {
+        SupabaseSync.setStatus('offline', `Gagal menyiapkan produk untuk sinkronisasi: ${error.message}`);
+        console.error('Gagal menyimpan ID sinkronisasi produk:', error);
+        return;
+      }
+    }
+    try {
+      SupabaseSync.queueProducts(updatedProducts, deletedSyncIds);
+    } catch (error) {
+      SupabaseSync.setStatus('offline', `Gagal menambahkan perubahan ke antrean: ${error.message}`);
+      console.error('Gagal mengantrekan perubahan Supabase:', error);
+    }
+  },
+
   // -------------------------------------------------------------
   // PRODUCTS METHODS
   // -------------------------------------------------------------
@@ -153,6 +195,7 @@ const DB = {
     const validated = await this.validateProductIdentity(product);
     const db = await this.getDB();
     const now = new Date().toISOString();
+    const minStock = Math.max(0, product.minStock === undefined ? 5 : Number(product.minStock) || 0);
 
     const record = {
       barcode: validated.barcode,
@@ -162,8 +205,15 @@ const DB = {
       unit: (product.unit || 'Pcs').trim(),
       buyPrice: Number(product.buyPrice) || 0,
       sellPrice: Number(product.sellPrice) || 0,
+      wholesaleSellPrice: Math.max(0, Number(product.wholesaleSellPrice) || 0),
+      wholesaleMinQty: Math.max(1, Math.floor(Number(product.wholesaleMinQty) || 1)),
       stock: Number(product.stock) || 0,
-      minStock: Number(product.minStock) || 5,
+      minStock,
+      wholesaleStock: Math.max(0, Math.floor(Number(product.wholesaleStock) || 0)),
+      wholesaleUnit: (product.wholesaleUnit || '').trim() || 'Grosir',
+      wholesaleUnitQty: Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1)),
+      retailTargetStock: Math.max(minStock + 1, Number(product.retailTargetStock) || minStock + 1),
+      syncId: typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined,
       createdAt: now,
       updatedAt: now
     };
@@ -195,9 +245,26 @@ const DB = {
             date: now
           });
         }
+        if (record.wholesaleStock > 0) {
+          lStore.add({
+            productId: newId,
+            productName: record.name,
+            type: 'INITIAL',
+            stockType: 'WHOLESALE',
+            qtyChange: record.wholesaleStock,
+            stockBefore: 0,
+            stockAfter: record.wholesaleStock,
+            unit: record.wholesaleUnit,
+            reference: 'Stok Grosir Awal Produk Baru',
+            date: now
+          });
+        }
       };
 
-      tx.oncomplete = () => resolve(record);
+      tx.oncomplete = () => {
+        this.queueProductSync([record]);
+        resolve(record);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
@@ -212,10 +279,14 @@ const DB = {
     const merged = { ...existing, ...updates };
     const validated = await this.validateProductIdentity(merged, id);
     const now = new Date().toISOString();
+    const minStock = updates.minStock !== undefined
+      ? Math.max(0, Number(updates.minStock) || 0)
+      : Math.max(0, Number(existing.minStock) || 5);
 
     const record = {
       ...merged,
       id: id,
+      syncId: existing.syncId || (typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined),
       barcode: validated.barcode,
       code: validated.code,
       name: (updates.name !== undefined ? updates.name : existing.name).trim(),
@@ -223,8 +294,26 @@ const DB = {
       unit: (updates.unit !== undefined ? updates.unit : existing.unit).trim(),
       buyPrice: updates.buyPrice !== undefined ? Number(updates.buyPrice) : existing.buyPrice,
       sellPrice: updates.sellPrice !== undefined ? Number(updates.sellPrice) : existing.sellPrice,
+      wholesaleSellPrice: updates.wholesaleSellPrice !== undefined
+        ? Math.max(0, Number(updates.wholesaleSellPrice) || 0)
+        : Number(existing.wholesaleSellPrice) || 0,
+      wholesaleMinQty: updates.wholesaleMinQty !== undefined
+        ? Math.max(1, Math.floor(Number(updates.wholesaleMinQty) || 1))
+        : Math.max(1, Math.floor(Number(existing.wholesaleMinQty) || 1)),
       stock: updates.stock !== undefined ? Number(updates.stock) : existing.stock,
-      minStock: updates.minStock !== undefined ? Number(updates.minStock) : existing.minStock,
+      minStock,
+      wholesaleStock: updates.wholesaleStock !== undefined
+        ? Math.max(0, Math.floor(Number(updates.wholesaleStock) || 0))
+        : Number(existing.wholesaleStock) || 0,
+      wholesaleUnit: updates.wholesaleUnit !== undefined
+        ? (updates.wholesaleUnit || '').trim() || 'Grosir'
+        : existing.wholesaleUnit || 'Grosir',
+      wholesaleUnitQty: updates.wholesaleUnitQty !== undefined
+        ? Math.max(1, Math.floor(Number(updates.wholesaleUnitQty) || 1))
+        : Math.max(1, Math.floor(Number(existing.wholesaleUnitQty) || 1)),
+      retailTargetStock: updates.retailTargetStock !== undefined
+        ? Math.max(minStock + 1, Number(updates.retailTargetStock) || minStock + 1)
+        : Math.max(minStock + 1, Number(existing.retailTargetStock) || minStock + 1),
       updatedAt: now
     };
 
@@ -239,8 +328,8 @@ const DB = {
       const lStore = tx.objectStore('stock_logs');
 
       // Check if stock was directly edited
-      if (updates.stock !== undefined && updates.stock !== existing.stock) {
-        const diff = updates.stock - existing.stock;
+      if (updates.stock !== undefined && record.stock !== (Number(existing.stock) || 0)) {
+        const diff = record.stock - (Number(existing.stock) || 0);
         lStore.add({
           productId: id,
           productName: record.name,
@@ -248,25 +337,48 @@ const DB = {
           qtyChange: diff,
           stockBefore: existing.stock,
           stockAfter: record.stock,
+          unit: record.unit,
           reference: updates.adjustmentReason || 'Penyesuaian Manual',
+          date: now
+        });
+      }
+      if (updates.wholesaleStock !== undefined && record.wholesaleStock !== (Number(existing.wholesaleStock) || 0)) {
+        const previousWholesaleStock = Number(existing.wholesaleStock) || 0;
+        lStore.add({
+          productId: id,
+          productName: record.name,
+          type: 'ADJUSTMENT',
+          stockType: 'WHOLESALE',
+          qtyChange: record.wholesaleStock - previousWholesaleStock,
+          stockBefore: previousWholesaleStock,
+          stockAfter: record.wholesaleStock,
+          unit: record.wholesaleUnit,
+          reference: updates.adjustmentReason || 'Penyesuaian Stok Grosir Manual',
           date: now
         });
       }
 
       pStore.put(record);
 
-      tx.oncomplete = () => resolve(record);
+      tx.oncomplete = () => {
+        this.queueProductSync([record]);
+        resolve(record);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
 
   async deleteProduct(id) {
     id = Number(id);
+    const existing = await this.getProductById(id);
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'stock_logs'], 'readwrite');
       tx.objectStore('products').delete(id);
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        this.queueProductSync([], existing && existing.syncId ? [existing.syncId] : []);
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
@@ -275,7 +387,58 @@ const DB = {
   // TRANSACTIONS & SALES CHECKOUT (ATOMIC STOCK DEDUCTION)
   // -------------------------------------------------------------
 
+  planRetailStock(product, requestedQty) {
+    let retailStock = Math.max(0, Number(product.stock) || 0);
+    let wholesaleStock = Math.max(0, Number(product.wholesaleStock) || 0);
+    const minStock = Math.max(0, Number(product.minStock) || 0);
+    const targetStock = Math.max(minStock + 1, Number(product.retailTargetStock) || minStock + 1);
+    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
+    const movements = [];
+
+    const transferToRetail = (target, when) => {
+      const packageCount = Math.min(
+        wholesaleStock,
+        Math.ceil(Math.max(0, target - retailStock) / unitsPerWholesale)
+      );
+      if (packageCount <= 0) return;
+
+      const retailBefore = retailStock;
+      const wholesaleBefore = wholesaleStock;
+      retailStock += packageCount * unitsPerWholesale;
+      wholesaleStock -= packageCount;
+      movements.push({
+        qty: packageCount * unitsPerWholesale,
+        stockBefore: retailBefore,
+        stockAfter: retailStock,
+        wholesaleQty: packageCount,
+        wholesaleStockBefore: wholesaleBefore,
+        wholesaleStockAfter: wholesaleStock,
+        when
+      });
+    };
+
+    if (retailStock <= minStock) transferToRetail(targetStock, 'BEFORE_SALE');
+    while (retailStock < requestedQty && wholesaleStock > 0) {
+      const previousStock = retailStock;
+      transferToRetail(Math.max(targetStock, requestedQty), 'BEFORE_SALE');
+      if (retailStock === previousStock) break;
+    }
+
+    if (retailStock < requestedQty) {
+      return { canFulfill: false, retailStock: product.stock, wholesaleStock: product.wholesaleStock, movements: [] };
+    }
+
+    const saleStockBefore = retailStock;
+    retailStock -= requestedQty;
+    if (retailStock <= minStock) transferToRetail(targetStock, 'AFTER_SALE');
+
+    return { canFulfill: true, retailStock, wholesaleStock, saleStockBefore, movements };
+  },
+
   async createTransaction(orderData) {
+    if (typeof SupabaseSync !== 'undefined' && SupabaseSync.session && navigator.onLine) {
+      await SupabaseSync.syncNow();
+    }
     const db = await this.getDB();
     const now = new Date().toISOString();
 
@@ -288,6 +451,7 @@ const DB = {
       let stockValidationFailed = false;
       let validationError = null;
       const requestedByProduct = new Map();
+      const stockPlans = new Map();
 
       (orderData.items || []).forEach(item => {
         const productId = Number(item.productId);
@@ -312,9 +476,17 @@ const DB = {
           if (!prod) {
             stockValidationFailed = true;
             validationError = `Produk dengan ID ${productId} tidak ditemukan!`;
-          } else if (requestedQty <= 0 || (Number(prod.stock) || 0) < requestedQty) {
+          } else if (requestedQty <= 0) {
             stockValidationFailed = true;
-            validationError = `Stok "${prod.name}" tidak cukup. Tersisa ${Number(prod.stock) || 0}!`;
+            validationError = `Jumlah produk "${prod.name}" tidak valid!`;
+          } else {
+            const plan = this.planRetailStock(prod, requestedQty);
+            if (!plan.canFulfill) {
+              stockValidationFailed = true;
+              validationError = `Stok "${prod.name}" tidak cukup. Eceran tersisa ${Number(prod.stock) || 0}, grosir tersisa ${Number(prod.wholesaleStock) || 0}!`;
+            } else {
+              stockPlans.set(productId, { product: prod, requestedQty, ...plan });
+            }
           }
 
           pendingReads--;
@@ -354,7 +526,9 @@ const DB = {
           const buyPrice = Number(item.buyPrice) || 0;
           const sellPrice = Number(item.sellPrice) || 0;
           const discount = Number(item.discount) || 0;
-          const lineTotal = (sellPrice * qty) - discount;
+          const lineTotal = item.subtotal !== undefined
+            ? Math.max(0, Number(item.subtotal) || 0)
+            : Math.max(0, (sellPrice * qty) - discount);
 
           subtotal += lineTotal;
           totalBuyPrice += (buyPrice * qty);
@@ -367,33 +541,65 @@ const DB = {
             unit: item.unit || 'Pcs',
             buyPrice: buyPrice,
             sellPrice: sellPrice,
+            wholesaleSellPrice: Number(item.wholesaleSellPrice) || 0,
+            wholesalePackages: Number(item.wholesalePackages) || 0,
+            wholesaleUnit: item.wholesaleUnit || 'Grosir',
+            wholesaleUnitQty: Math.max(1, Math.floor(Number(item.wholesaleUnitQty) || 1)),
+            retailQty: item.retailQty === undefined ? qty : Number(item.retailQty) || 0,
+            wholesaleSubtotal: Number(item.wholesaleSubtotal) || 0,
+            retailSubtotal: item.retailSubtotal === undefined
+              ? (sellPrice * qty)
+              : Number(item.retailSubtotal) || 0,
             qty: qty,
             discount: discount,
             subtotal: lineTotal
           });
 
-          const getReq = pStore.get(Number(item.productId));
-          getReq.onsuccess = () => {
-            const prod = getReq.result;
-            if (!prod) return;
+        });
 
-            const stockBefore = Number(prod.stock) || 0;
-            const stockAfter = stockBefore - qty;
-            prod.stock = stockAfter;
-            prod.updatedAt = now;
-            pStore.put(prod);
+        stockPlans.forEach((plan, productId) => {
+          const prod = plan.product;
 
+          const addTransferLog = (movement) => {
             logStore.add({
-              productId: prod.id,
+              productId,
               productName: prod.name,
-              type: 'SALE',
-              qtyChange: -qty,
-              stockBefore: stockBefore,
-              stockAfter: stockAfter,
-              reference: invoiceNo,
+              type: 'TRANSFER',
+              stockType: 'RETAIL',
+              qtyChange: movement.qty,
+              stockBefore: movement.stockBefore,
+              stockAfter: movement.stockAfter,
+              wholesaleQtyChange: -movement.wholesaleQty,
+              wholesaleStockBefore: movement.wholesaleStockBefore,
+              wholesaleStockAfter: movement.wholesaleStockAfter,
+              unit: prod.unit || 'Pcs',
+              wholesaleUnit: prod.wholesaleUnit || 'Grosir',
+              reference: `Otomatis Grosir ke Eceran - ${invoiceNo}`,
               date: now
             });
           };
+
+          plan.movements.filter(movement => movement.when === 'BEFORE_SALE').forEach(addTransferLog);
+
+          prod.stock = plan.retailStock;
+          prod.wholesaleStock = plan.wholesaleStock;
+          prod.updatedAt = now;
+          pStore.put(prod);
+
+          logStore.add({
+            productId,
+            productName: prod.name,
+            type: 'SALE',
+            stockType: 'RETAIL',
+            qtyChange: -plan.requestedQty,
+            stockBefore: plan.saleStockBefore,
+            stockAfter: plan.saleStockBefore - plan.requestedQty,
+            unit: prod.unit || 'Pcs',
+            reference: invoiceNo,
+            date: now
+          });
+
+          plan.movements.filter(movement => movement.when === 'AFTER_SALE').forEach(addTransferLog);
         });
 
         const orderDiscount = Number(orderData.discount) || 0;
@@ -426,7 +632,10 @@ const DB = {
         };
       };
 
-      tx.oncomplete = () => resolve(record);
+      tx.oncomplete = () => {
+        this.queueProductSync([...stockPlans.values()].map(plan => plan.product));
+        resolve(record);
+      };
       tx.onabort = () => reject(new Error(validationError || 'Transaksi dibatalkan!'));
       tx.onerror = () => reject(tx.error || new Error(validationError || 'Gagal menyimpan transaksi!'));
     });
@@ -464,9 +673,10 @@ const DB = {
   // -------------------------------------------------------------
 
   async processRestock(restockBatch) {
-    // restockBatch: { supplier: string, invoiceNote: string, items: [{ productId, qty, buyPrice }] }
+    // Items use retail units unless stockType is WHOLESALE.
     const db = await this.getDB();
     const now = new Date().toISOString();
+    const changedProducts = [];
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'stock_logs'], 'readwrite');
@@ -478,29 +688,41 @@ const DB = {
         : `Barang Masuk / Restock`;
 
       restockBatch.items.forEach(item => {
-        const qty = Number(item.qty) || 0;
+        const qty = item.stockType === 'WHOLESALE'
+          ? Math.floor(Number(item.qty) || 0)
+          : Number(item.qty) || 0;
         if (qty <= 0) return;
+        const stockType = item.stockType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
 
         const getReq = pStore.get(Number(item.productId));
         getReq.onsuccess = () => {
           const prod = getReq.result;
           if (prod) {
-            const stockBefore = prod.stock || 0;
+            const stockField = stockType === 'WHOLESALE' ? 'wholesaleStock' : 'stock';
+            const stockBefore = Number(prod[stockField]) || 0;
             const stockAfter = stockBefore + qty;
-            prod.stock = stockAfter;
+            prod[stockField] = stockAfter;
+            if (!prod.syncId && typeof SupabaseSync !== 'undefined') prod.syncId = SupabaseSync.createId();
             if (item.buyPrice && Number(item.buyPrice) > 0) {
               prod.buyPrice = Number(item.buyPrice);
             }
             prod.updatedAt = now;
             pStore.put(prod);
+            changedProducts.push(prod);
 
             logStore.add({
               productId: prod.id,
               productName: prod.name,
               type: 'RESTOCK',
+              stockType,
               qtyChange: qty,
               stockBefore: stockBefore,
               stockAfter: stockAfter,
+              unit: stockType === 'WHOLESALE' ? (prod.wholesaleUnit || 'Grosir') : (prod.unit || 'Pcs'),
+              buyPrice: Number(item.buyPrice) || Number(prod.buyPrice) || 0,
+              totalCost: qty * (stockType === 'WHOLESALE'
+                ? (Number(prod.wholesaleUnitQty) || 1)
+                : 1) * (Number(item.buyPrice) || Number(prod.buyPrice) || 0),
               reference: reference + (restockBatch.supplier ? ` - ${restockBatch.supplier}` : ''),
               date: now
             });
@@ -508,7 +730,10 @@ const DB = {
         };
       });
 
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        this.queueProductSync(changedProducts);
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
@@ -636,7 +861,15 @@ const DB = {
 
       const buyPrice = Math.max(0, Number(row.buyPrice) || 0);
       const sellPrice = Math.max(0, Number(row.sellPrice) || 0);
-      const minStock = Number(row.minStock) || 5;
+      const wholesaleSellPrice = row.wholesaleSellPrice === null || row.wholesaleSellPrice === undefined
+        ? null
+        : Math.max(0, Number(row.wholesaleSellPrice) || 0);
+      const wholesaleMinQty = row.wholesaleMinQty === null || row.wholesaleMinQty === undefined
+        ? null
+        : Math.max(1, Math.floor(Number(row.wholesaleMinQty) || 1));
+      const minStock = row.minStock === null || row.minStock === undefined
+        ? 5
+        : Math.max(0, Number(row.minStock) || 0);
       const category = (row.category || 'Umum').toString().trim();
       const unit = (row.unit || 'Pcs').toString().trim();
 
@@ -651,9 +884,17 @@ const DB = {
           unit: unit || existing.unit,
           buyPrice: buyPrice > 0 ? buyPrice : existing.buyPrice,
           sellPrice: sellPrice > 0 ? sellPrice : existing.sellPrice,
-          minStock: minStock > 0 ? minStock : existing.minStock,
+          wholesaleSellPrice: wholesaleSellPrice !== null
+            ? wholesaleSellPrice
+            : Number(existing.wholesaleSellPrice) || 0,
+          wholesaleMinQty: wholesaleMinQty || existing.wholesaleMinQty || 1,
+          minStock,
+          wholesaleUnit: row.wholesaleUnit || existing.wholesaleUnit || 'Grosir',
+          wholesaleUnitQty: row.wholesaleUnitQty || existing.wholesaleUnitQty || 1,
+          retailTargetStock: row.retailTargetStock || existing.retailTargetStock || (minStock + 1),
           // KEEP EXISTING RUNNING STOCK!
           stock: existing.stock,
+          wholesaleStock: Number(existing.wholesaleStock) || 0,
           updatedAt: now
         });
         report.updated++;
@@ -661,6 +902,7 @@ const DB = {
         // NEW PRODUCT: ADD TO DATABASE, USE INITIAL STOCK
         const initialStock = Math.max(0, Number(row.stock) || 0);
         toInsert.push({
+          syncId: typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined,
           barcode: barcode,
           code: code,
           name: name || `Produk Baru ${barcode || code}`,
@@ -668,8 +910,14 @@ const DB = {
           unit: unit,
           buyPrice: buyPrice,
           sellPrice: sellPrice,
+          wholesaleSellPrice: wholesaleSellPrice || 0,
+          wholesaleMinQty: wholesaleMinQty || 1,
           stock: initialStock,
           minStock: minStock,
+          wholesaleStock: Math.max(0, Math.floor(Number(row.wholesaleStock) || 0)),
+          wholesaleUnit: row.wholesaleUnit || 'Grosir',
+          wholesaleUnitQty: Math.max(1, Math.floor(Number(row.wholesaleUnitQty) || 1)),
+          retailTargetStock: Math.max(minStock + 1, Number(row.retailTargetStock) || minStock + 1),
           createdAt: now,
           updatedAt: now
         });
@@ -691,6 +939,7 @@ const DB = {
         const addReq = pStore.add(item);
         addReq.onsuccess = (e) => {
           const newId = e.target.result;
+          item.id = newId;
           if (item.stock > 0) {
             logStore.add({
               productId: newId,
@@ -703,10 +952,27 @@ const DB = {
               date: now
             });
           }
+          if (item.wholesaleStock > 0) {
+            logStore.add({
+              productId: newId,
+              productName: item.name,
+              type: 'INITIAL',
+              stockType: 'WHOLESALE',
+              qtyChange: item.wholesaleStock,
+              stockBefore: 0,
+              stockAfter: item.wholesaleStock,
+              unit: item.wholesaleUnit,
+              reference: 'Import Excel - Stok Grosir Awal',
+              date: now
+            });
+          }
         };
       });
 
-      tx.oncomplete = () => resolve(report);
+      tx.oncomplete = () => {
+        this.queueProductSync([...toUpdate, ...toInsert]);
+        resolve(report);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
@@ -774,6 +1040,19 @@ const DB = {
       throw new Error('Format file backup JSON tidak valid!');
     }
 
+    const restoredProducts = backupJson.data.products || [];
+    const syncConfigured = typeof SupabaseSync !== 'undefined' && SupabaseSync.isConfigured();
+    if (syncConfigured) {
+      restoredProducts.forEach(product => {
+        if (!product.syncId) product.syncId = SupabaseSync.createId();
+      });
+    }
+    const previousProducts = mode === 'replace' ? await this.getAllProducts() : [];
+    const previousSyncConfig = mode === 'replace' ? await this.getSetting('supabase_config', null) : null;
+    const restoredSyncIds = new Set(restoredProducts.map(product => product.syncId).filter(Boolean));
+    const deletedSyncIds = previousProducts
+      .map(product => product.syncId)
+      .filter(syncId => syncId && !restoredSyncIds.has(syncId));
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'transactions', 'stock_logs', 'settings'], 'readwrite');
@@ -792,6 +1071,9 @@ const DB = {
         (backupJson.data.transactions || []).forEach(item => tStore.add(item));
         (backupJson.data.stock_logs || []).forEach(item => lStore.add(item));
         (backupJson.data.settings || []).forEach(item => sStore.add(item));
+        if (previousSyncConfig) {
+          sStore.put({ key: 'supabase_config', value: previousSyncConfig, updatedAt: new Date().toISOString() });
+        }
       } else {
         // Merge mode
         (backupJson.data.products || []).forEach(item => pStore.put(item));
@@ -800,19 +1082,26 @@ const DB = {
         (backupJson.data.settings || []).forEach(item => sStore.put(item));
       }
 
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        this.queueProductSync(restoredProducts, deletedSyncIds);
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
 
   async clearAllData() {
+    const existingProducts = await this.getAllProducts();
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'transactions', 'stock_logs'], 'readwrite');
       tx.objectStore('products').clear();
       tx.objectStore('transactions').clear();
       tx.objectStore('stock_logs').clear();
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        this.queueProductSync([], existingProducts.map(product => product.syncId).filter(Boolean));
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error);
     });
   },
@@ -982,6 +1271,7 @@ const DB = {
         if (!opname) { reject(new Error('Data opname tidak ditemukan!')); return; }
 
         const now = new Date().toISOString();
+        const changedProducts = [];
         const tx2 = db.transaction(['products', 'stock_logs', 'stock_opname'], 'readwrite');
         const pStore = tx2.objectStore('products');
         const lStore = tx2.objectStore('stock_logs');
@@ -998,8 +1288,10 @@ const DB = {
             if (!prod) return;
             const stockBefore = prod.stock;
             prod.stock = item.physicalStock;
+            if (!prod.syncId && typeof SupabaseSync !== 'undefined') prod.syncId = SupabaseSync.createId();
             prod.updatedAt = now;
             pStore.put(prod);
+            changedProducts.push(prod);
             lStore.add({
               productId: prod.id,
               productName: prod.name,
@@ -1018,7 +1310,10 @@ const DB = {
         opname.completedAt = now;
         oStore.put(opname);
 
-        tx2.oncomplete = () => resolve(true);
+        tx2.oncomplete = () => {
+          this.queueProductSync(changedProducts);
+          resolve(true);
+        };
         tx2.onerror = () => reject(tx2.error);
       };
       getReq.onerror = () => reject(getReq.error);

@@ -5,11 +5,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#059669">
-  <meta name="description" content="Aplikasi POS Kasir Toko Kelontong Offline-First dengan IndexedDB dan SheetJS">
+  <meta name="description" content="Aplikasi POS Kasir Toko Kelontong dengan IndexedDB, sinkronisasi stok Supabase, dan SheetJS">
   <title>POS Toko Kelontong Qorsya - Kasir & Stok</title>
   <link rel="manifest" href="manifest.json">
   <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
-  <link rel="stylesheet" href="css/style.css?v=20261123.3">
+  <link rel="stylesheet" href="css/style.css?v=20261202.1">
 </head>
 
 <body class="pos-kiosk">
@@ -121,7 +121,7 @@
           <span class="status-dot"></span> Online (Siap Offline)
         </div>
         <div class="text-xs text-muted">
-          PWA & Database Lokal (IndexedDB)
+          PWA • IndexedDB + Supabase
         </div>
       </div>
     </aside>
@@ -328,7 +328,7 @@
         <div class="section-header">
           <div>
             <h2>Manajemen Produk & Stok</h2>
-            <p>Kelola data master barang kelontong, barcode, harga jual, dan modal HPP.</p>
+            <p>Kelola stok eceran/grosir, harga eceran, harga grosir per kemasan, dan modal HPP.</p>
           </div>
           <div class="flex gap-2">
             <button type="button" class="btn btn-secondary" onclick="Products.loadInitialSampleData()">
@@ -374,7 +374,7 @@
                   <th onclick="Products.sortBy('name')" style="cursor: pointer;">Nama Produk ⬍</th>
                   <th>Kategori</th>
                   <th onclick="Products.sortBy('buyPrice')" style="cursor: pointer;">Harga Beli ⬍</th>
-                  <th onclick="Products.sortBy('sellPrice')" style="cursor: pointer;">Harga Jual ⬍</th>
+                  <th onclick="Products.sortBy('sellPrice')" style="cursor: pointer;">Harga Jual Eceran / Grosir ⬍</th>
                   <th onclick="Products.sortBy('margin')" style="cursor: pointer;">Laba (Margin) ⬍</th>
                   <th onclick="Products.sortBy('stock')" style="cursor: pointer;">Stok ⬍</th>
                   <th class="text-right">Aksi</th>
@@ -399,6 +399,9 @@
             <h2>Barang Masuk & Restock Stok</h2>
             <p>Tambah stok barang dari supplier atau kulakan grosir secara otomatis.</p>
           </div>
+          <button type="button" class="btn btn-secondary" onclick="ExcelService.exportRestockExcel()">
+            📑 Export Excel Restock
+          </button>
         </div>
 
         <div class="card">
@@ -430,8 +433,9 @@
                   <th class="col-num">#</th>
                   <th>Nama Produk</th>
                   <th>Stok Sekarang</th>
+                  <th>Jenis Stok</th>
                   <th>Jumlah Masuk</th>
-                  <th>Harga Beli Baru (Rp)</th>
+                  <th>Harga Beli per Eceran (Rp)</th>
                   <th>Total Biaya</th>
                   <th class="text-right">Aksi</th>
                 </tr>
@@ -473,6 +477,7 @@
                 <option value="ALL">Semua Jenis Mutasi</option>
                 <option value="SALE">Penjualan Kasir</option>
                 <option value="RESTOCK">Barang Masuk (Restock)</option>
+                <option value="TRANSFER">Transfer Grosir ke Eceran</option>
                 <option value="INITIAL">Stok Awal</option>
                 <option value="ADJUSTMENT">Penyesuaian Manual</option>
               </select>
@@ -728,8 +733,8 @@
       <section id="view-settings" class="view-panel">
         <div class="section-header">
           <div>
-            <h2>Pengaturan Toko & Printer</h2>
-            <p>Atur identitas warung kelontong dan format cetak struk kasir.</p>
+            <h2>Pengaturan Toko, Sinkronisasi & Printer</h2>
+            <p>Atur identitas toko, sinkronisasi stok antarperangkat, dan printer kasir.</p>
           </div>
         </div>
 
@@ -774,6 +779,40 @@
               💾 Simpan Pengaturan Toko
             </button>
           </form>
+        </div>
+
+        <div class="card mt-3" style="max-width: 650px;">
+          <h3 class="font-semibold mb-2">Sinkronisasi Stok Antarperangkat (Supabase)</h3>
+          <p class="text-sm text-muted mb-3">
+            Gunakan akun Supabase yang sama di semua perangkat. Perubahan tersimpan lokal saat offline dan dikirim saat koneksi kembali.
+          </p>
+          <div class="form-group">
+            <label class="form-label" for="supabaseProjectUrl">Project URL:</label>
+            <input type="url" id="supabaseProjectUrl" class="form-control" placeholder="https://project-id.supabase.co" autocomplete="url">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="supabaseAnonKey">Publishable / anon key:</label>
+            <input type="text" id="supabaseAnonKey" class="form-control" placeholder="sb_publishable_... atau anon key" autocomplete="off">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="supabaseEmail">Email akun Supabase:</label>
+            <input type="email" id="supabaseEmail" class="form-control" autocomplete="username">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="supabasePassword">Password akun Supabase:</label>
+            <input type="password" id="supabasePassword" class="form-control" autocomplete="current-password">
+          </div>
+          <div class="form-group">
+            <span id="supabaseSyncStatus" class="status-badge status-offline"><span class="status-dot"></span> Belum Terhubung</span>
+            <p id="supabaseSyncDetail" class="text-xs text-muted mt-2">Konfigurasi Supabase untuk mulai berbagi stok.</p>
+          </div>
+          <div class="flex gap-2">
+            <button type="button" class="btn btn-primary" onclick="App.connectSupabase('upload')">Kirim stok perangkat ini</button>
+            <button type="button" class="btn btn-secondary" onclick="App.connectSupabase('download')">Ambil / gabungkan stok cloud</button>
+          </div>
+          <p class="text-xs text-muted mt-2">
+            Perangkat pertama: kirim data lokal. Perangkat berikutnya: ambil/gabungkan data cloud. Jangan bagikan service_role key.
+          </p>
         </div>
 
         <div class="card mt-3" style="max-width: 650px;">
@@ -1147,10 +1186,22 @@
               <input type="number" id="prodModalBuyPrice" class="form-control" min="0" placeholder="0" inputmode="numeric" required>
             </div>
             <div class="form-group">
-              <label class="form-label">Harga Jual Kasir:*</label>
+              <label class="form-label">Harga Jual Eceran:*</label>
               <input type="number" id="prodModalSellPrice" class="form-control" min="0" placeholder="0" inputmode="numeric" required>
             </div>
           </div>
+
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">Harga Jual Grosir per Kemasan:</label>
+              <input type="number" id="prodModalWholesaleSellPrice" class="form-control" min="0" value="0" inputmode="numeric">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Minimal Kemasan untuk Harga Grosir:</label>
+              <input type="number" id="prodModalWholesaleMinQty" class="form-control" min="1" step="1" value="1" inputmode="numeric">
+            </div>
+          </div>
+          <p class="text-xs text-muted mb-3">Harga grosir diterapkan otomatis untuk setiap kemasan utuh setelah jumlah minimal tercapai; sisa satuan tetap memakai harga eceran.</p>
 
           <div class="mb-3">
             <span id="prodModalMarginBadge" class="margin-badge">Laba: Rp 0 (0%)</span>
@@ -1158,14 +1209,37 @@
 
           <div class="form-grid-2">
             <div class="form-group">
-              <label class="form-label">Stok Sekarang:</label>
-              <input type="number" id="prodModalStock" class="form-control" min="0" value="0" inputmode="numeric">
+              <label class="form-label">Stok Eceran Sekarang:</label>
+              <input type="number" id="prodModalStock" class="form-control" min="0" step="1" value="0" inputmode="numeric">
             </div>
             <div class="form-group">
-              <label class="form-label">Batas Minimum Stok (Peringatan):</label>
-              <input type="number" id="prodModalMinStock" class="form-control" min="0" value="5" inputmode="numeric">
+              <label class="form-label">Batas Minimum Stok Eceran:</label>
+              <input type="number" id="prodModalMinStock" class="form-control" min="0" step="1" value="5" inputmode="numeric">
             </div>
           </div>
+
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">Stok Grosir Sekarang:</label>
+              <input type="number" id="prodModalWholesaleStock" class="form-control" min="0" step="1" value="0" inputmode="numeric">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Jumlah Eceran per Grosir:</label>
+              <input type="number" id="prodModalWholesaleUnitQty" class="form-control" min="1" step="1" value="1" inputmode="numeric">
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label class="form-label">Nama Satuan Grosir:</label>
+              <input type="text" id="prodModalWholesaleUnit" class="form-control" value="Grosir" placeholder="Dus, Karton, Pack">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Target Isi Ulang Stok Eceran:</label>
+              <input type="number" id="prodModalRetailTargetStock" class="form-control" min="1" step="1" value="11" inputmode="numeric">
+            </div>
+          </div>
+          <p class="text-xs text-muted mb-3">Saat stok eceran menyentuh batas minimum, stok grosir dipindahkan otomatis hingga target isi ulang (dibulatkan ke satuan grosir utuh).</p>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" onclick="Products.closeModal()">Batal</button>
@@ -1574,6 +1648,7 @@
   <script src="vendor/zxing.min.js"></script>
   <!-- 4. Core POS Modules -->
   <script src="js/db.js"></script>
+  <script src="js/supabase-sync.js"></script>
   <script src="js/state.js"></script>
   <script src="js/printer.js?v=20261123.9"></script>
   <script src="js/pos.js?v=20261123.4"></script>
@@ -1586,7 +1661,7 @@
   <script src="js/opname.js"></script>
   <script src="js/scanner.js"></script>
   <script src="js/pos-scanner.js"></script>
-  <script src="js/app.js?v=20261125.2"></script>
+  <script src="js/app.js?v=20261202.1"></script>
 </body>
 
 </html>

@@ -110,8 +110,24 @@ const ExcelService = {
       const unit = (getVal(['satuan', 'unit', 'kemasan']) || 'Pcs').toString().trim();
       const buyPrice = Number(getVal(['hargabeli', 'beli', 'modal', 'hpp', 'cost'])) || 0;
       const sellPrice = Number(getVal(['hargajual', 'jual', 'harga', 'price'])) || 0;
-      const stock = Number(getVal(['stokawal', 'stok', 'stock', 'qty', 'jumlah'])) || 0;
-      const minStock = Number(getVal(['minstok', 'minimumstok', 'safetystock'])) || 5;
+      const wholesaleSellPriceValue = getVal(['hargagrosir', 'hargagrosirperkemasan', 'wholesalesellprice']);
+      const wholesaleSellPrice = wholesaleSellPriceValue === ''
+        ? null
+        : Math.max(0, Number(wholesaleSellPriceValue) || 0);
+      const wholesaleMinQtyValue = getVal(['mingrosirkemasan', 'minimalgrosir', 'wholesaleminqty']);
+      const wholesaleMinQty = wholesaleMinQtyValue === ''
+        ? null
+        : Math.max(1, Math.floor(Number(wholesaleMinQtyValue) || 1));
+      const stock = Number(getVal(['stokawal', 'stoksaatini', 'stokeceran', 'stok', 'stock', 'qty', 'jumlah'])) || 0;
+      const minStockValue = getVal(['minstokeceran', 'minstok', 'minimumstok', 'safetystock']);
+      const minStock = minStockValue === '' ? 5 : Math.max(0, Number(minStockValue) || 0);
+      const wholesaleStockValue = getVal(['stokgrosir', 'grosirstok', 'wholesalestock']);
+      const wholesaleStock = wholesaleStockValue === '' ? null : Math.max(0, Number(wholesaleStockValue) || 0);
+      const wholesaleUnitQtyValue = getVal(['isigrosir', 'jumlahisigrosir', 'wholesaleunitqty']);
+      const wholesaleUnitQty = wholesaleUnitQtyValue === '' ? null : Math.max(1, Math.floor(Number(wholesaleUnitQtyValue) || 1));
+      const wholesaleUnit = (getVal(['satuangrosir', 'wholesaleunit']) || '').toString().trim() || null;
+      const retailTargetStockValue = getVal(['targeteceran', 'targetstokeceran', 'retailtargetstock']);
+      const retailTargetStock = retailTargetStockValue === '' ? null : Math.max(0, Number(retailTargetStockValue) || 0);
 
       const item = {
         rowNum: idx + 2,
@@ -122,8 +138,14 @@ const ExcelService = {
         unit,
         buyPrice,
         sellPrice,
+        wholesaleSellPrice,
+        wholesaleMinQty,
         stock,
         minStock,
+        wholesaleStock,
+        wholesaleUnitQty,
+        wholesaleUnit,
+        retailTargetStock,
         status: 'NEW', // 'NEW', 'UPDATE', 'INVALID'
         reason: '',
         existingProduct: null
@@ -181,7 +203,7 @@ const ExcelService = {
 
       if (matched) {
         item.status = 'UPDATE';
-        item.reason = `Update Master (Stok berjalan ${matched.stock} aman dipertahankan)`;
+        item.reason = `Update Master (Stok eceran ${matched.stock} dan grosir ${Number(matched.wholesaleStock) || 0} dipertahankan)`;
         item.existingProduct = matched;
         updateCount++;
       } else {
@@ -356,7 +378,7 @@ const ExcelService = {
       </div>
 
       <div class="alert-info mt-3">
-        💡 <strong>Perhatian Stok:</strong> Produk yang sudah ada diperbarui harga dan datanya tanpa mengganggu atau menimpa stok fisik yang sedang berjalan di kasir.
+        💡 <strong>Perhatian Stok:</strong> Produk yang sudah ada diperbarui data dan konfigurasinya tanpa menimpa stok eceran maupun grosir yang sedang berjalan.
       </div>
 
       ${errorRowsHtml}
@@ -389,8 +411,11 @@ const ExcelService = {
     const data = products.map((p, idx) => {
       const margin = (p.sellPrice || 0) - (p.buyPrice || 0);
       const marginPct = p.sellPrice > 0 ? ((margin / p.sellPrice) * 100).toFixed(1) : 0;
-      const totalNilaiModal = (p.stock || 0) * (p.buyPrice || 0);
-      const totalNilaiJual = (p.stock || 0) * (p.sellPrice || 0);
+      const wholesaleStock = Number(p.wholesaleStock) || 0;
+      const wholesaleUnitQty = Math.max(1, Number(p.wholesaleUnitQty) || 1);
+      const totalEceranSetara = (Number(p.stock) || 0) + (wholesaleStock * wholesaleUnitQty);
+      const totalNilaiModalKeseluruhan = totalEceranSetara * (p.buyPrice || 0);
+      const totalNilaiJual = totalEceranSetara * (p.sellPrice || 0);
 
       return {
         'No': idx + 1,
@@ -401,11 +426,20 @@ const ExcelService = {
         'Satuan': p.unit || 'Pcs',
         'Harga_Beli': p.buyPrice || 0,
         'Harga_Jual': p.sellPrice || 0,
+        'Harga_Grosir_per_Kemasan': p.wholesaleSellPrice || 0,
+        'Min_Grosir_Kemasan': p.wholesaleMinQty || 1,
         'Laba_Per_Pcs': margin,
         'Margin_Persen': `${marginPct}%`,
         'Stok_Saat_Ini': p.stock || 0,
-        'Min_Stok': p.minStock || 5,
-        'Total_Nilai_Modal': totalNilaiModal,
+        'Stok_Eceran': p.stock || 0,
+        'Min_Stok_Eceran': p.minStock ?? 5,
+        'Target_Stok_Eceran': p.retailTargetStock || ((Number(p.minStock) || 5) + 1),
+        'Stok_Grosir': wholesaleStock,
+        'Satuan_Grosir': p.wholesaleUnit || 'Grosir',
+        'Isi_Grosir': wholesaleUnitQty,
+        'Total_Stok_Eceran_Setara': totalEceranSetara,
+        'Min_Stok': p.minStock ?? 5,
+        'Total_Nilai_Modal': totalNilaiModalKeseluruhan,
         'Total_Nilai_Jual': totalNilaiJual
       };
     });
@@ -417,6 +451,69 @@ const ExcelService = {
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     XLSX.writeFile(workbook, `Data_Produk_Stok_Kelontong_${dateStr}.xlsx`);
     App.showToast('File Excel produk berhasil diunduh!', 'success');
+  },
+
+  async exportRestockExcel() {
+    if (!window.XLSX) {
+      App.showToast('SheetJS belum siap.', 'error');
+      return;
+    }
+
+    try {
+      const logs = (await DB.getStockLogs(Number.MAX_SAFE_INTEGER))
+        .filter(log => log.type === 'RESTOCK');
+      const supplier = document.getElementById('restockSupplier')?.value.trim() || '';
+      const invoiceNote = document.getElementById('restockNote')?.value.trim() || '';
+      const stagedItems = Inventory.restockItems || [];
+      const historyRows = logs.map(log => ({
+        'Tanggal': log.date ? new Date(log.date).toLocaleString('id-ID') : '',
+        'Produk': log.productName || '',
+        'Jenis_Stok': log.stockType === 'WHOLESALE' ? 'Grosir' : 'Eceran',
+        'Jumlah_Masuk': log.qtyChange || 0,
+        'Satuan': log.unit || (log.stockType === 'WHOLESALE' ? 'Grosir' : 'Pcs'),
+        'Stok_Sebelum': log.stockBefore || 0,
+        'Stok_Sesudah': log.stockAfter || 0,
+        'Harga_Beli_per_Eceran': log.buyPrice || 0,
+        'Total_Biaya': log.totalCost || 0,
+        'Referensi_Supplier_Faktur': log.reference || ''
+      }));
+      const stagedRows = stagedItems.map(item => {
+        const multiplier = item.stockType === 'WHOLESALE' ? item.wholesaleUnitQty : 1;
+        const qty = Number(item.qty) || 0;
+        const buyPrice = Number(item.buyPrice) || 0;
+        return {
+          'Produk': item.name,
+          'Jenis_Stok': item.stockType === 'WHOLESALE' ? 'Grosir' : 'Eceran',
+          'Jumlah_Masuk': qty,
+          'Satuan': item.stockType === 'WHOLESALE' ? item.wholesaleUnit : item.unit,
+          'Setara_Eceran': qty * multiplier,
+          'Harga_Beli_per_Eceran': buyPrice,
+          'Total_Biaya': qty * multiplier * buyPrice,
+          'Supplier': supplier,
+          'No_Faktur_Catatan': invoiceNote
+        };
+      });
+
+      if (historyRows.length === 0 && stagedRows.length === 0) {
+        App.showToast('Belum ada riwayat atau daftar restock untuk diexport!', 'warning');
+        return;
+      }
+
+      const workbook = XLSX.utils.book_new();
+      if (historyRows.length > 0) {
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(historyRows), 'Riwayat_Restock');
+      }
+      if (stagedRows.length > 0) {
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(stagedRows), 'Daftar_Disiapkan');
+      }
+
+      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      XLSX.writeFile(workbook, `Data_Restock_Kulak_${dateStr}.xlsx`);
+      App.showToast('File Excel restock berhasil diunduh!', 'success');
+    } catch (err) {
+      console.error(err);
+      App.showToast(`Gagal export restock: ${err.message}`, 'error');
+    }
   },
 
   async exportTransactionsExcel() {
@@ -463,6 +560,10 @@ const ExcelService = {
           'Qty': it.qty,
           'Harga_Beli': it.buyPrice,
           'Harga_Jual': it.sellPrice,
+          'Harga_Jual_Eceran': it.sellPrice,
+          'Harga_Grosir_per_Kemasan': it.wholesaleSellPrice || 0,
+          'Kemasan_Grosir_Terjual': it.wholesalePackages || 0,
+          'Qty_Eceran': it.retailQty === undefined ? it.qty : it.retailQty,
           'Subtotal_Penjualan': it.subtotal,
           'Total_HPP': itemHpp,
           'Laba_Kotor_Item': itemLaba
@@ -594,6 +695,10 @@ const ExcelService = {
           'Qty': it.qty,
           'Harga_Beli': it.buyPrice,
           'Harga_Jual': it.sellPrice,
+          'Harga_Jual_Eceran': it.sellPrice,
+          'Harga_Grosir_per_Kemasan': it.wholesaleSellPrice || 0,
+          'Kemasan_Grosir_Terjual': it.wholesalePackages || 0,
+          'Qty_Eceran': it.retailQty === undefined ? it.qty : it.retailQty,
           'Subtotal': it.subtotal,
           'Total_HPP': hpp,
           'Laba_Item': it.subtotal - hpp
@@ -646,8 +751,14 @@ const ExcelService = {
         'Satuan': 'Pcs',
         'Harga_Beli': 34000,
         'Harga_Jual': 38000,
+        'Harga_Grosir_per_Kemasan': 420000,
+        'Min_Grosir_Kemasan': 1,
         'Stok_Awal': 50,
-        'Min_Stok': 10
+        'Min_Stok': 10,
+        'Stok_Grosir': 2,
+        'Satuan_Grosir': 'Dus',
+        'Isi_Grosir': 12,
+        'Target_Stok_Eceran': 30
       },
       {
         'Barcode': '',

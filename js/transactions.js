@@ -184,7 +184,7 @@ const Transactions = {
           <td class="text-muted">${idx + 1}</td>
           <td class="font-medium">${App.escapeHtml(it.name)}</td>
           <td class="text-center">${it.qty} ${it.unit || 'Pcs'}</td>
-          <td class="text-right">${App.formatRupiah(it.sellPrice)}</td>
+          <td class="text-right">${POS.getItemPriceDescription(it)}</td>
           <td class="text-right font-medium">${App.formatRupiah(it.subtotal)}</td>
           <td class="text-right text-emerald">+${App.formatRupiah(lineProfit)}</td>
         </tr>

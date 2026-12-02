@@ -7,6 +7,7 @@ console.log('=== TEST 1: Syntactic Check of All JS Files ===');
 const jsFiles = [
   'sample/initial-data.js',
   'js/db.js',
+  'js/supabase-sync.js',
   'js/state.js',
   'js/printer.js',
   'js/pos.js',
@@ -36,6 +37,82 @@ if (syntaxErrors > 0) {
   console.error(`Failing early due to ${syntaxErrors} syntax errors.`);
   process.exit(1);
 }
+
+console.log('\n=== TEST 1A: Supabase Product Sync Payload & Offline Queue ===');
+const syncStorage = new Map();
+const syncSandbox = {
+  window: { crypto: { randomUUID: () => 'generated-sync-id' } },
+  document: { getElementById: () => null },
+  navigator: { onLine: false },
+  localStorage: {
+    getItem: key => syncStorage.get(key) || null,
+    setItem: (key, value) => syncStorage.set(key, value)
+  },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  fetch
+};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/supabase-sync.js'), 'utf8')}\nglobalThis.SupabaseSync = SupabaseSync;`,
+  syncSandbox,
+  { filename: 'js/supabase-sync.js' }
+);
+const syncService = syncSandbox.SupabaseSync;
+syncService.config = { email: 'kasir@example.com' };
+syncService.session = { user: { id: 'user-123' } };
+const cloudRow = syncService.productRow({ id: 8, syncId: 'product-uuid', name: 'Beras', stock: 12, updatedAt: '2026-01-01T00:00:00.000Z' });
+if (
+  cloudRow.owner_id !== 'user-123' ||
+  cloudRow.sync_id !== 'product-uuid' ||
+  cloudRow.data.id !== undefined ||
+  cloudRow.data.stock !== 12
+) {
+  console.error('Supabase product payload mismatch:', cloudRow);
+  process.exit(1);
+}
+syncService.queueProducts([{ id: 8, syncId: 'product-uuid', name: 'Beras', stock: 10 }], ['deleted-uuid']);
+const queuedSync = JSON.parse(syncStorage.get('qorsya_supabase_pending:kasir%40example.com') || '{}');
+if (
+  syncService.pending.products['product-uuid']?.stock !== 10 ||
+  !syncService.pending.deletedIds.includes('deleted-uuid') ||
+  queuedSync.products?.['product-uuid']?.stock !== 10
+) {
+  console.error('Offline changes were not preserved in the Supabase sync queue:', syncService.pending);
+  process.exit(1);
+}
+console.log('  ✓ Product sync payload omits device-local IDs and scopes rows to the signed-in user.');
+console.log('  ✓ Stock changes and deletions remain queued while offline.');
+const productPageRequests = [];
+syncService.request = async (endpoint, options) => {
+  productPageRequests.push({ endpoint, range: options.headers.Range });
+  if (productPageRequests.length < 3) {
+    const pageStart = (productPageRequests.length - 1) * 500;
+    return Array.from({ length: 500 }, (_, index) => ({ sync_id: `row-${pageStart + index}` }));
+  }
+  return [{ sync_id: 'row-1000' }];
+};
+const fetchedProductRows = await syncService.fetchProductRows();
+if (
+  fetchedProductRows.length !== 1001 ||
+  productPageRequests.length !== 3 ||
+  productPageRequests[0].range !== '0-499' ||
+  productPageRequests[1].range !== '500-999' ||
+  productPageRequests[2].range !== '1000-1499'
+) {
+  console.error('Supabase product pagination mismatch:', productPageRequests, fetchedProductRows.length);
+  process.exit(1);
+}
+await syncService.fetchProductRows('2026-01-01T00:00:00.000Z');
+if (!productPageRequests[3].endpoint.includes('updated_at=gte.2026-01-01T00%3A00%3A00.000Z')) {
+  console.error('Incremental Supabase query is missing its updated_at cursor:', productPageRequests[3]);
+  process.exit(1);
+}
+console.log('  ✓ Cloud product downloads page through catalogs larger than Supabase’s 1,000-row API limit.');
+console.log('  ✓ Subsequent downloads request only records updated since the saved sync cursor.');
 
 console.log('\n=== TEST 1B: Bluetooth ESC/POS Encoding & Native Bridge ===');
 const printerSandbox = {
@@ -257,6 +334,117 @@ if (updatedInDB.stock !== 12 || updatedInDB.sellPrice !== 6500) {
   console.error('Failed stock preservation test!');
   process.exit(1);
 }
+
+console.log('\n=== TEST 3B: Wholesale-to-Retail Stock Planning ===');
+const dbSandbox = {};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/db.js'), 'utf8')}\nglobalThis.DB = DB;`,
+  dbSandbox,
+  { filename: 'js/db.js' }
+);
+const refillPlan = dbSandbox.DB.planRetailStock({
+  stock: 6,
+  minStock: 5,
+  retailTargetStock: 20,
+  wholesaleStock: 3,
+  wholesaleUnitQty: 12
+}, 2);
+const wholesaleSalePlan = dbSandbox.DB.planRetailStock({
+  stock: 0,
+  minStock: 5,
+  retailTargetStock: 20,
+  wholesaleStock: 2,
+  wholesaleUnitQty: 12
+}, 3);
+const insufficientPlan = dbSandbox.DB.planRetailStock({
+  stock: 0,
+  minStock: 5,
+  retailTargetStock: 20,
+  wholesaleStock: 1,
+  wholesaleUnitQty: 12
+}, 13);
+if (
+  !refillPlan.canFulfill ||
+  refillPlan.retailStock !== 28 ||
+  refillPlan.wholesaleStock !== 1 ||
+  refillPlan.movements[0].when !== 'AFTER_SALE' ||
+  !wholesaleSalePlan.canFulfill ||
+  wholesaleSalePlan.retailStock !== 21 ||
+  wholesaleSalePlan.wholesaleStock !== 0 ||
+  insufficientPlan.canFulfill ||
+  insufficientPlan.movements.length !== 0
+) {
+  console.error('Wholesale-to-retail stock planning mismatch:', { refillPlan, wholesaleSalePlan, insufficientPlan });
+  process.exit(1);
+}
+console.log('  ✓ Retail stock refills at its minimum using whole wholesale packs.');
+console.log('  ✓ Sales can use wholesale stock when retail stock is empty.');
+console.log('  ✓ An insufficient combined stock plan does not produce partial stock movements.');
+
+console.log('\n=== TEST 3C: Restock Excel Export Includes Both Sheets ===');
+let restockWorkbook = null;
+const mockXlsx = {
+  utils: {
+    book_new: () => ({ SheetNames: [], Sheets: {} }),
+    json_to_sheet: rows => rows,
+    book_append_sheet(workbook, sheet, name) {
+      workbook.SheetNames.push(name);
+      workbook.Sheets[name] = sheet;
+    }
+  },
+  writeFile(workbook) {
+    restockWorkbook = workbook;
+  }
+};
+const excelSandbox = {
+  window: { XLSX: mockXlsx },
+  XLSX: mockXlsx,
+  document: { getElementById: id => ({ value: id === 'restockSupplier' ? 'Supplier Uji' : 'INV-UJI' }) },
+  DB: {
+    getStockLogs: async () => [{
+      type: 'RESTOCK',
+      date: '2026-01-01T00:00:00.000Z',
+      productName: 'Produk Uji',
+      stockType: 'WHOLESALE',
+      qtyChange: 2,
+      unit: 'Dus',
+      buyPrice: 100,
+      totalCost: 2400
+    }]
+  },
+  Inventory: {
+    restockItems: [{
+      name: 'Produk Disiapkan',
+      stockType: 'WHOLESALE',
+      qty: 2,
+      wholesaleUnit: 'Dus',
+      wholesaleUnitQty: 12,
+      unit: 'Pcs',
+      buyPrice: 100
+    }]
+  },
+  App: { showToast() {} },
+  console,
+  Date,
+  Number,
+  Math
+};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/excel.js'), 'utf8')}\nglobalThis.ExcelService = ExcelService;`,
+  excelSandbox,
+  { filename: 'js/excel.js' }
+);
+await excelSandbox.ExcelService.exportRestockExcel();
+if (
+  !restockWorkbook ||
+  JSON.stringify(restockWorkbook.SheetNames) !== JSON.stringify(['Riwayat_Restock', 'Daftar_Disiapkan']) ||
+  restockWorkbook.Sheets.Daftar_Disiapkan[0].Total_Biaya !== 2400 ||
+  restockWorkbook.Sheets.Riwayat_Restock[0].Total_Biaya !== 2400
+) {
+  console.error('Restock Excel export mismatch:', restockWorkbook);
+  process.exit(1);
+}
+console.log('  ✓ Export contains saved restock history and the current staged list.');
 
 console.log('\n=== TEST 4: Profit, Margin & Basket Calculations ===');
 const sampleItems = [

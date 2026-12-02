@@ -12,6 +12,7 @@ const App = {
     try {
       await DB.init();
       console.log('IndexedDB siap.');
+      await SupabaseSync.init();
     } catch (e) {
       console.error('Gagal inisialisasi IndexedDB:', e);
       this.showToast('Gagal memuat database browser!', 'error');
@@ -197,6 +198,14 @@ const App = {
     if (widthSelect) widthSelect.value = s.printerWidth || '58mm';
     if (cashierInput) cashierInput.value = s.cashierName || 'Kasir 1';
 
+    const syncConfig = SupabaseSync.config || {};
+    const supabaseUrl = document.getElementById('supabaseProjectUrl');
+    const supabaseKey = document.getElementById('supabaseAnonKey');
+    const supabaseEmail = document.getElementById('supabaseEmail');
+    if (supabaseUrl) supabaseUrl.value = syncConfig.url || '';
+    if (supabaseKey) supabaseKey.value = syncConfig.anonKey || '';
+    if (supabaseEmail) supabaseEmail.value = syncConfig.email || '';
+
     // Update brand title in topbar
     const brandName = document.getElementById('topbarStoreName');
     if (brandName) brandName.textContent = s.storeName || 'TOKO KELONTONG QORSYA';
@@ -271,6 +280,23 @@ const App = {
     }
 
     await PrinterService.saveConfig(newPrinterConfig);
+  },
+
+  async connectSupabase(mode) {
+    const passwordInput = document.getElementById('supabasePassword');
+    try {
+      await SupabaseSync.connect({
+        url: document.getElementById('supabaseProjectUrl').value,
+        anonKey: document.getElementById('supabaseAnonKey').value,
+        email: document.getElementById('supabaseEmail').value
+      }, passwordInput.value, mode);
+      passwordInput.value = '';
+      await State.refreshProducts();
+      this.showToast('Sinkronisasi Supabase berhasil dihubungkan.', 'success');
+    } catch (error) {
+      SupabaseSync.setStatus('offline', error.message);
+      this.showToast(`Gagal menghubungkan Supabase: ${error.message}`, 'error', 6000);
+    }
   },
 
   // -------------------------------------------------------------

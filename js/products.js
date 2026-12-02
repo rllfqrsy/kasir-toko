@@ -178,7 +178,7 @@ const Products = {
     tbody.innerHTML = pagedItems.map((p, idx) => {
       const margin = (p.sellPrice || 0) - (p.buyPrice || 0);
       const marginPct = p.sellPrice > 0 ? ((margin / p.sellPrice) * 100).toFixed(0) : 0;
-      const stockBadge = POS.getStockBadge(p.stock, p.minStock);
+      const stockBadge = POS.getStockBadge(p.stock, p.minStock, p.wholesaleStock, p.wholesaleUnitQty, p.unit);
 
       const barcodeHtml = p.barcode 
         ? `<span class="badge-barcode">𝄃𝄃 ${App.escapeHtml(p.barcode)}</span>` 
@@ -196,13 +196,21 @@ const Products = {
           <td class="font-medium">${App.escapeHtml(p.name)}</td>
           <td><span class="category-tag">${App.escapeHtml(p.category || 'Umum')}</span></td>
           <td class="text-muted">${App.formatRupiah(p.buyPrice)}</td>
-          <td class="font-semibold text-emerald">${App.formatRupiah(p.sellPrice)}</td>
+          <td class="font-semibold text-emerald">
+            <div>${App.formatRupiah(p.sellPrice)} / ${App.escapeHtml(p.unit || 'Pcs')}</div>
+            ${Number(p.wholesaleSellPrice) > 0
+              ? `<div class="text-xs text-muted">${App.formatRupiah(p.wholesaleSellPrice)} / ${App.escapeHtml(p.wholesaleUnit || 'Grosir')} · min ${Number(p.wholesaleMinQty) || 1}</div>`
+              : ''}
+          </td>
           <td>
             <span class="margin-text ${margin >= 0 ? 'text-emerald' : 'text-danger'}">
               +${App.formatRupiah(margin)} (${marginPct}%)
             </span>
           </td>
-          <td>${stockBadge} <span class="text-xs text-muted">(${App.escapeHtml(p.unit || 'Pcs')})</span></td>
+          <td>
+            ${stockBadge} <span class="text-xs text-muted">(${App.escapeHtml(p.unit || 'Pcs')})</span>
+            <div class="text-xs text-muted">${Number(p.wholesaleStock) || 0} ${App.escapeHtml(p.wholesaleUnit || 'Grosir')} · ${Number(p.wholesaleUnitQty) || 1} ${App.escapeHtml(p.unit || 'Pcs')}/${App.escapeHtml(p.wholesaleUnit || 'Grosir')}</div>
+          </td>
           <td class="text-right table-actions">
             <button class="btn-action edit" title="Edit Produk" onclick="Products.openEditModal(${p.id})">
               ✏️ Edit
@@ -267,8 +275,14 @@ const Products = {
     document.getElementById('prodModalId').value = '';
     document.getElementById('prodModalMinStock').value = 5;
     document.getElementById('prodModalUnit').value = 'Pcs';
+    document.getElementById('prodModalWholesaleSellPrice').value = 0;
+    document.getElementById('prodModalWholesaleMinQty').value = 1;
     document.getElementById('prodModalStock').value = 0;
     document.getElementById('prodModalStock').disabled = false; // Stock can be set for new product
+    document.getElementById('prodModalWholesaleStock').value = 0;
+    document.getElementById('prodModalWholesaleUnit').value = 'Grosir';
+    document.getElementById('prodModalWholesaleUnitQty').value = 1;
+    document.getElementById('prodModalRetailTargetStock').value = 11;
 
     const badge = document.getElementById('prodModalMarginBadge');
     if (badge) {
@@ -304,8 +318,14 @@ const Products = {
     document.getElementById('prodModalUnit').value = product.unit || 'Pcs';
     document.getElementById('prodModalBuyPrice').value = product.buyPrice || 0;
     document.getElementById('prodModalSellPrice').value = product.sellPrice || 0;
+    document.getElementById('prodModalWholesaleSellPrice').value = product.wholesaleSellPrice || 0;
+    document.getElementById('prodModalWholesaleMinQty').value = product.wholesaleMinQty || 1;
     document.getElementById('prodModalStock').value = product.stock || 0;
-    document.getElementById('prodModalMinStock').value = product.minStock || 5;
+    document.getElementById('prodModalMinStock').value = product.minStock ?? 5;
+    document.getElementById('prodModalWholesaleStock').value = product.wholesaleStock || 0;
+    document.getElementById('prodModalWholesaleUnit').value = product.wholesaleUnit || 'Grosir';
+    document.getElementById('prodModalWholesaleUnitQty').value = product.wholesaleUnitQty || 1;
+    document.getElementById('prodModalRetailTargetStock').value = product.retailTargetStock || (Number(product.minStock || 5) + 1);
 
     // Recalculate margin badge
     const profit = (product.sellPrice || 0) - (product.buyPrice || 0);
@@ -340,8 +360,14 @@ const Products = {
     const unit = document.getElementById('prodModalUnit').value.trim() || 'Pcs';
     const buyPrice = Number(document.getElementById('prodModalBuyPrice').value) || 0;
     const sellPrice = Number(document.getElementById('prodModalSellPrice').value) || 0;
+    const wholesaleSellPrice = Math.max(0, Number(document.getElementById('prodModalWholesaleSellPrice').value) || 0);
+    const wholesaleMinQty = Math.max(1, Math.floor(Number(document.getElementById('prodModalWholesaleMinQty').value) || 1));
     const stock = Number(document.getElementById('prodModalStock').value) || 0;
-    const minStock = Number(document.getElementById('prodModalMinStock').value) || 5;
+    const minStock = Math.max(0, Number(document.getElementById('prodModalMinStock').value) || 0);
+    const wholesaleStock = Math.max(0, Number(document.getElementById('prodModalWholesaleStock').value) || 0);
+    const wholesaleUnit = document.getElementById('prodModalWholesaleUnit').value.trim() || 'Grosir';
+    const wholesaleUnitQty = Math.max(1, Math.floor(Number(document.getElementById('prodModalWholesaleUnitQty').value) || 1));
+    const retailTargetStock = Math.max(minStock + 1, Number(document.getElementById('prodModalRetailTargetStock').value) || minStock + 1);
 
     // RULE ENFORCEMENT: At least Barcode OR Code is required!
     if (!barcode && !code) {
@@ -366,8 +392,14 @@ const Products = {
       unit,
       buyPrice,
       sellPrice,
+      wholesaleSellPrice,
+      wholesaleMinQty,
       stock,
-      minStock
+      minStock,
+      wholesaleStock,
+      wholesaleUnit,
+      wholesaleUnitQty,
+      retailTargetStock
     };
 
     try {
