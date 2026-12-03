@@ -2,23 +2,34 @@
  * Main Application Orchestrator & UI Controller
  */
 const App = {
+  modulesInitialized: false,
+
   async init() {
     console.log('Inisialisasi Toko Kelontong POS...');
-    document.body.classList.add('pos-kiosk');
-    this.updatePOSClock();
-    this.posClockTimer = setInterval(() => this.updatePOSClock(), 1000);
 
     // 1. Initialize IndexedDB
     try {
       await DB.init();
       console.log('IndexedDB siap.');
       await SupabaseSync.init();
+      this.updateAuthGate();
     } catch (e) {
       console.error('Gagal inisialisasi IndexedDB:', e);
       this.showToast('Gagal memuat database browser!', 'error');
     }
 
-    // 2. Load Store Settings & Products
+    this.updateAuthGate();
+    if (SupabaseSync.isAuthenticated()) await this.initializeWorkspace();
+    this.registerServiceWorker();
+  },
+
+  async initializeWorkspace() {
+    if (this.modulesInitialized) return;
+    document.body.classList.add('pos-kiosk');
+    this.updatePOSClock();
+    this.posClockTimer = setInterval(() => this.updatePOSClock(), 1000);
+
+    // Load Store Settings & Products
     await State.loadSettings();
     await State.refreshProducts();
 
@@ -33,13 +44,12 @@ const App = {
     await KasirSession.init();
     await StockOpname.init();
 
-    // 4. Bind Global UI Events & Shortcuts
+    // Bind Global UI Events & Shortcuts
     this.bindGlobalEvents();
     this.updateOnlineBadge();
     this.initSettingsForm();
-
-    // 5. Register PWA Service Worker
-    this.registerServiceWorker();
+    this.modulesInitialized = true;
+    this.updateAuthGate();
 
     // If database is completely empty on first run, show welcoming toast with quick seed
     if (State.products.length === 0) {
@@ -47,6 +57,94 @@ const App = {
         this.showToast('Database masih kosong. Anda bisa klik "Data Contoh" di menu Produk!', 'info', 6000);
       }, 1200);
     }
+  },
+
+  canAccessTab(tabName) {
+    if (tabName === 'cart') tabName = 'pos';
+    if (SupabaseSync.hasRole('owner')) return true;
+    if (SupabaseSync.hasRole('admin')) {
+      return ['pos', 'products', 'inventory', 'transactions', 'kasir', 'opname', 'excel'].includes(tabName);
+    }
+    return tabName === 'pos' && SupabaseSync.hasRole('cashier');
+  },
+
+  updateAuthGate() {
+    const authenticated = SupabaseSync.isAuthenticated();
+    const login = document.getElementById('loginScreen');
+    const shell = document.getElementById('appShell');
+    if (login) login.hidden = authenticated;
+    if (shell) shell.hidden = !authenticated;
+
+    const loginUsername = document.getElementById('loginUsername');
+    const signedInUsername = document.getElementById('signedInUsername');
+    const signedInRole = document.getElementById('signedInRole');
+    const roleNames = { owner: 'Owner', admin: 'Admin', cashier: 'Kasir' };
+    if (signedInUsername) signedInUsername.textContent = SupabaseSync.username;
+    if (signedInRole) signedInRole.textContent = roleNames[SupabaseSync.role] || '';
+
+    document.querySelectorAll('.sidebar-nav-item, .bottom-nav-item').forEach(button => {
+      const tab = button.dataset.tab;
+      if (tab) button.hidden = authenticated && !this.canAccessTab(tab);
+    });
+
+    if (authenticated) {
+      document.getElementById('loginPassword').value = '';
+      const ownerUsersCard = document.getElementById('ownerUsersCard');
+      if (ownerUsersCard) ownerUsersCard.hidden = !SupabaseSync.hasRole('owner');
+      if (!this.canAccessTab(State.activeTab || 'pos')) this.switchTab('pos');
+      if (SupabaseSync.hasRole('owner') && State.activeTab === 'settings') this.loadStoreUsers();
+    } else if (loginUsername) {
+      setTimeout(() => loginUsername.focus(), 0);
+    }
+  },
+
+  async requireLogin(message) {
+    await SupabaseSync.logout();
+    this.updateAuthGate();
+    const status = document.getElementById('loginStatus');
+    if (status) {
+      status.classList.add('login-error');
+      status.textContent = message || 'Silakan login kembali.';
+    }
+  },
+
+  async handleLogin(event) {
+    event.preventDefault();
+    const usernameInput = document.getElementById('loginUsername');
+    const passwordInput = document.getElementById('loginPassword');
+    const submitButton = document.getElementById('loginSubmitBtn');
+    const status = document.getElementById('loginStatus');
+    submitButton.disabled = true;
+    status.classList.remove('login-error');
+    status.textContent = 'Memeriksa akun...';
+    try {
+      await SupabaseSync.login(usernameInput.value, passwordInput.value);
+      await this.initializeWorkspace();
+      this.updateAuthGate();
+      this.bindRoleAccess();
+      status.textContent = '';
+    } catch (error) {
+      status.classList.add('login-error');
+      status.textContent = error.message || 'Login gagal. Periksa username dan password.';
+      passwordInput.value = '';
+      passwordInput.focus();
+    } finally {
+      submitButton.disabled = false;
+    }
+  },
+
+  async logout() {
+    await SupabaseSync.logout();
+    this.updateAuthGate();
+  },
+
+  bindRoleAccess() {
+    document.querySelectorAll('.sidebar-nav-item').forEach(button => {
+      button.hidden = !this.canAccessTab(button.dataset.tab);
+    });
+    document.querySelectorAll('.bottom-nav-item').forEach(button => {
+      button.hidden = !this.canAccessTab(button.dataset.tab);
+    });
   },
 
   bindGlobalEvents() {
@@ -118,6 +216,10 @@ const App = {
   },
 
   switchTab(tabName) {
+    if (!this.canAccessTab(tabName)) {
+      this.showToast('Akun Anda tidak memiliki akses ke menu tersebut.', 'warning');
+      return;
+    }
     State.activeTab = tabName;
     document.body.classList.toggle('pos-kiosk', tabName === 'pos');
 
@@ -175,6 +277,9 @@ const App = {
       KasirSession.renderView();
     } else if (tabName === 'opname') {
       StockOpname.renderView();
+    } else if (tabName === 'settings') {
+      this.initSettingsForm();
+      if (SupabaseSync.hasRole('owner')) this.loadStoreUsers();
     }
   },
 
@@ -198,13 +303,8 @@ const App = {
     if (widthSelect) widthSelect.value = s.printerWidth || '58mm';
     if (cashierInput) cashierInput.value = s.cashierName || 'Kasir 1';
 
-    const syncConfig = SupabaseSync.config || {};
-    const supabaseUrl = document.getElementById('supabaseProjectUrl');
-    const supabaseKey = document.getElementById('supabaseAnonKey');
-    const supabaseEmail = document.getElementById('supabaseEmail');
-    if (supabaseUrl) supabaseUrl.value = syncConfig.url || '';
-    if (supabaseKey) supabaseKey.value = syncConfig.anonKey || '';
-    if (supabaseEmail) supabaseEmail.value = syncConfig.email || '';
+    const ownerUsersCard = document.getElementById('ownerUsersCard');
+    if (ownerUsersCard) ownerUsersCard.hidden = !SupabaseSync.hasRole('owner');
 
     // Update brand title in topbar
     const brandName = document.getElementById('topbarStoreName');
@@ -282,20 +382,79 @@ const App = {
     await PrinterService.saveConfig(newPrinterConfig);
   },
 
-  async connectSupabase(mode) {
-    const passwordInput = document.getElementById('supabasePassword');
+  async loadStoreUsers() {
+    if (!SupabaseSync.hasRole('owner')) return;
+    const list = document.getElementById('storeUsersList');
+    if (!list) return;
+    list.textContent = 'Memuat akun...';
     try {
-      await SupabaseSync.connect({
-        url: document.getElementById('supabaseProjectUrl').value,
-        anonKey: document.getElementById('supabaseAnonKey').value,
-        email: document.getElementById('supabaseEmail').value
-      }, passwordInput.value, mode);
-      passwordInput.value = '';
-      await State.refreshProducts();
-      this.showToast('Sinkronisasi Supabase berhasil dihubungkan.', 'success');
+      const users = await SupabaseSync.listUsers();
+      list.innerHTML = users.map(user => {
+        const roleName = user.role === 'admin' ? 'Admin' : user.role === 'cashier' ? 'Kasir' : 'Owner';
+        const safeUsername = this.escapeHtml(user.username);
+        const isCurrent = user.auth_user_id === SupabaseSync.session.user.id;
+        return `
+          <div class="account-row">
+            <div><strong>${safeUsername}</strong><small>${roleName}${user.is_active ? '' : ' • Nonaktif'}</small></div>
+            <select class="form-control form-control-sm" data-user-role="${user.auth_user_id}" ${isCurrent || user.role === 'owner' ? 'disabled' : ''}>
+              <option value="cashier" ${user.role === 'cashier' ? 'selected' : ''}>Kasir</option>
+              <option value="admin" ${user.role === 'admin' ? 'selected' : ''}>Admin</option>
+            </select>
+            <div class="account-actions">
+              <button type="button" class="btn btn-secondary btn-sm" data-user-password="${user.auth_user_id}" ${isCurrent || user.role === 'owner' ? 'disabled' : ''}>Ubah Password</button>
+              <button type="button" class="btn ${user.is_active ? 'btn-danger' : 'btn-secondary'} btn-sm"
+                data-user-active="${user.auth_user_id}" data-active="${user.is_active}" ${isCurrent || user.role === 'owner' ? 'disabled' : ''}>
+                ${user.is_active ? 'Nonaktifkan' : 'Aktifkan'}
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+
+      list.querySelectorAll('[data-user-role]').forEach(select => {
+        select.addEventListener('change', () => this.updateStoreUser(select.dataset.userRole, { role: select.value }));
+      });
+      list.querySelectorAll('[data-user-password]').forEach(button => {
+        button.addEventListener('click', async () => {
+          const password = window.prompt('Masukkan password baru (minimal 10 karakter):');
+          if (password === null) return;
+          await this.updateStoreUser(button.dataset.userPassword, { password });
+        });
+      });
+      list.querySelectorAll('[data-user-active]').forEach(button => {
+        button.addEventListener('click', () => this.updateStoreUser(button.dataset.userActive, {
+          isActive: button.dataset.active !== 'true'
+        }));
+      });
     } catch (error) {
-      SupabaseSync.setStatus('offline', error.message);
-      this.showToast(`Gagal menghubungkan Supabase: ${error.message}`, 'error', 6000);
+      list.textContent = error.message;
+      this.showToast(`Gagal memuat akun: ${error.message}`, 'error', 6000);
+    }
+  },
+
+  async handleCreateStoreUser(event) {
+    event.preventDefault();
+    const form = document.getElementById('createStoreUserForm');
+    const username = document.getElementById('newUserUsername').value.trim();
+    const passwordInput = document.getElementById('newUserPassword');
+    const role = document.getElementById('newUserRole').value;
+    try {
+      await SupabaseSync.createUser({ username, password: passwordInput.value, role });
+      form.reset();
+      this.showToast(`Akun ${username} berhasil dibuat.`, 'success');
+      await this.loadStoreUsers();
+    } catch (error) {
+      this.showToast(`Gagal membuat akun: ${error.message}`, 'error', 6000);
+    }
+  },
+
+  async updateStoreUser(authUserId, updates) {
+    try {
+      await SupabaseSync.updateUser({ authUserId, ...updates });
+      this.showToast('Akun berhasil diperbarui.', 'success');
+      await this.loadStoreUsers();
+    } catch (error) {
+      this.showToast(`Gagal memperbarui akun: ${error.message}`, 'error', 6000);
+      await this.loadStoreUsers();
     }
   },
 

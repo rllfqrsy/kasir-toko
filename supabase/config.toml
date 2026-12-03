@@ -1,0 +1,11 @@
+[functions.login]
+verify_jwt = false
+
+[functions.bootstrap-owner]
+verify_jwt = false
+
+[functions.manage-users]
+verify_jwt = false
+
+[functions.sync-products]
+verify_jwt = false

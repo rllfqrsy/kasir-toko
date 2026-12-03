@@ -46,6 +46,119 @@ body {
   height: 100vh;
 }
 
+[hidden] {
+  display: none !important;
+}
+
+.login-screen {
+  min-height: 100vh;
+  width: 100vw;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  overflow: auto;
+  background:
+    radial-gradient(ellipse at 18% 0%, rgba(5, 150, 105, 0.12), transparent 42%),
+    var(--bg-body);
+}
+
+.login-card {
+  width: min(100%, 410px);
+  padding: 36px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: #ffffff;
+  box-shadow: var(--shadow-md);
+}
+
+.login-brand-mark {
+  width: 48px;
+  height: 48px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 16px;
+  border-radius: 14px;
+  background: var(--primary-light);
+  color: var(--primary);
+  font-size: 24px;
+  font-weight: 800;
+}
+
+.login-eyebrow {
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.login-card h1 {
+  margin: 4px 0;
+  font-size: 26px;
+}
+
+.login-status {
+  min-height: 22px;
+  margin: 8px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.login-status.login-error {
+  color: var(--danger);
+}
+
+.login-offline-note {
+  margin-top: 16px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.login-card button:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.signed-in-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.signed-in-user small {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.account-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.account-row:last-child {
+  border-bottom: 0;
+}
+
+.account-row small {
+  display: block;
+  color: var(--text-muted);
+}
+
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 /* -------------------------------------------------------------
    Layout Structure
    ------------------------------------------------------------- */

@@ -7,6 +7,8 @@ console.log('=== TEST 1: Syntactic Check of All JS Files ===');
 const jsFiles = [
   'sample/initial-data.js',
   'js/db.js',
+  'js/supabase-config.js',
+  'scripts/build-supabase-config.js',
   'js/supabase-sync.js',
   'js/state.js',
   'js/printer.js',
@@ -41,12 +43,16 @@ if (syntaxErrors > 0) {
 console.log('\n=== TEST 1A: Supabase Product Sync Payload & Offline Queue ===');
 const syncStorage = new Map();
 const syncSandbox = {
-  window: { crypto: { randomUUID: () => 'generated-sync-id' } },
+  window: {
+    crypto: { randomUUID: () => 'generated-sync-id' },
+    QORSYA_SUPABASE_CONFIG: { url: 'https://test-project.supabase.co', anonKey: 'public-test-key' }
+  },
   document: { getElementById: () => null },
   navigator: { onLine: false },
   localStorage: {
     getItem: key => syncStorage.get(key) || null,
-    setItem: (key, value) => syncStorage.set(key, value)
+    setItem: (key, value) => syncStorage.set(key, value),
+    removeItem: key => syncStorage.delete(key)
   },
   sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   console,
@@ -62,11 +68,16 @@ vm.runInNewContext(
   { filename: 'js/supabase-sync.js' }
 );
 const syncService = syncSandbox.SupabaseSync;
-syncService.config = { email: 'kasir@example.com' };
-syncService.session = { user: { id: 'user-123' } };
+syncService.config = syncSandbox.window.QORSYA_SUPABASE_CONFIG;
+syncService.session = {
+  user: {
+    id: 'user-123',
+    app_metadata: { owner_id: 'store-owner-123', role: 'owner', username: 'owner' }
+  }
+};
 const cloudRow = syncService.productRow({ id: 8, syncId: 'product-uuid', name: 'Beras', stock: 12, updatedAt: '2026-01-01T00:00:00.000Z' });
 if (
-  cloudRow.owner_id !== 'user-123' ||
+  cloudRow.owner_id !== 'store-owner-123' ||
   cloudRow.sync_id !== 'product-uuid' ||
   cloudRow.data.id !== undefined ||
   cloudRow.data.stock !== 12
@@ -75,7 +86,7 @@ if (
   process.exit(1);
 }
 syncService.queueProducts([{ id: 8, syncId: 'product-uuid', name: 'Beras', stock: 10 }], ['deleted-uuid']);
-const queuedSync = JSON.parse(syncStorage.get('qorsya_supabase_pending:kasir%40example.com') || '{}');
+const queuedSync = JSON.parse(syncStorage.get('qorsya_supabase_pending:store-owner-123') || '{}');
 if (
   syncService.pending.products['product-uuid']?.stock !== 10 ||
   !syncService.pending.deletedIds.includes('deleted-uuid') ||
@@ -86,28 +97,104 @@ if (
 }
 console.log('  ✓ Product sync payload omits device-local IDs and scopes rows to the signed-in user.');
 console.log('  ✓ Stock changes and deletions remain queued while offline.');
-const productPageRequests = [];
-syncService.request = async (endpoint, options) => {
-  productPageRequests.push({ endpoint, range: options.headers.Range });
-  if (productPageRequests.length < 3) {
-    const pageStart = (productPageRequests.length - 1) * 500;
-    return Array.from({ length: 500 }, (_, index) => ({ sync_id: `row-${pageStart + index}` }));
+syncStorage.set('qorsya_bound_store_id', 'store-owner-123');
+syncService.setSession({
+  access_token: 'access-token',
+  refresh_token: 'refresh-token',
+  expires_in: 3600,
+  user: {
+    id: 'cashier-user',
+    app_metadata: { owner_id: 'store-owner-123', role: 'cashier', username: 'cashier' }
   }
-  return [{ sync_id: 'row-1000' }];
+});
+if (
+  !syncService.isAuthenticated() ||
+  !syncService.hasRole('cashier') ||
+  syncService.hasRole('owner') ||
+  !syncStorage.has('qorsya_supabase_session')
+) {
+  console.error('Persistent Supabase role session check failed:', syncService.session);
+  process.exit(1);
+}
+syncStorage.set('qorsya_bound_store_id', 'another-store');
+if (syncService.isAuthenticated()) {
+  console.error('A session for another store was accepted on this device.');
+  process.exit(1);
+}
+syncStorage.set('qorsya_bound_store_id', 'store-owner-123');
+syncService.session.user.app_metadata.role = 'owner';
+console.log('  ✓ Authenticated role metadata persists locally, while other stores are blocked on this device.');
+
+let testRole = 'cashier';
+const appSandbox = {
+  document: { addEventListener: () => {} },
+  window: {},
+  SupabaseSync: { hasRole: (...roles) => roles.includes(testRole) },
+  console,
+  setTimeout
+};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/app.js'), 'utf8')}\nglobalThis.App = App;`,
+  appSandbox,
+  { filename: 'js/app.js' }
+);
+const appAccess = appSandbox.App;
+if (
+  !appAccess.canAccessTab('pos') ||
+  appAccess.canAccessTab('products') ||
+  appAccess.canAccessTab('settings')
+) {
+  console.error('Cashier menu permissions mismatch.');
+  process.exit(1);
+}
+testRole = 'admin';
+if (!appAccess.canAccessTab('products') || !appAccess.canAccessTab('transactions') || appAccess.canAccessTab('settings')) {
+  console.error('Admin menu permissions mismatch.');
+  process.exit(1);
+}
+testRole = 'owner';
+if (!appAccess.canAccessTab('settings')) {
+  console.error('Owner menu permissions mismatch.');
+  process.exit(1);
+}
+const settingsHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+if (
+  !settingsHtml.includes('id="loginUsername"') ||
+  !settingsHtml.includes('id="loginPassword"') ||
+  /id="supabase(?:ProjectUrl|AnonKey|Email|Password)"/.test(settingsHtml)
+) {
+  console.error('Login/settings form exposes unexpected authentication fields.');
+  process.exit(1);
+}
+console.log('  ✓ Owner, Admin, and cashier menu permissions are separated; login asks only username and password.');
+
+const productPageRequests = [];
+syncService.invokeFunction = async (name, payload) => {
+  productPageRequests.push({ name, payload });
+  if (productPageRequests.length < 3) {
+    return {
+      rows: Array.from({ length: 500 }, (_, index) => ({
+        sync_id: `row-${payload.offset + index}`,
+        updated_at: '2026-01-01T00:00:00.000Z'
+      }))
+    };
+  }
+  return { rows: [{ sync_id: 'row-1000', updated_at: '2026-01-01T00:00:00.000Z' }] };
 };
 const fetchedProductRows = await syncService.fetchProductRows();
 if (
   fetchedProductRows.length !== 1001 ||
   productPageRequests.length !== 3 ||
-  productPageRequests[0].range !== '0-499' ||
-  productPageRequests[1].range !== '500-999' ||
-  productPageRequests[2].range !== '1000-1499'
+  productPageRequests[0].name !== 'sync-products' ||
+  productPageRequests[0].payload.offset !== 0 ||
+  productPageRequests[1].payload.offset !== 500 ||
+  productPageRequests[2].payload.offset !== 1000
 ) {
   console.error('Supabase product pagination mismatch:', productPageRequests, fetchedProductRows.length);
   process.exit(1);
 }
 await syncService.fetchProductRows('2026-01-01T00:00:00.000Z');
-if (!productPageRequests[3].endpoint.includes('updated_at=gte.2026-01-01T00%3A00%3A00.000Z')) {
+if (productPageRequests[3].payload.since !== '2026-01-01T00:00:00.000Z') {
   console.error('Incremental Supabase query is missing its updated_at cursor:', productPageRequests[3]);
   process.exit(1);
 }

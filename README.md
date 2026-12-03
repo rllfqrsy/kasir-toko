@@ -57,11 +57,13 @@ Aplikasi Kasir (Point of Sale) modern, minimalis, ringan, dan cepat yang diranca
    - Filter tanggal: *Hari Ini*, *7 Hari Terakhir*, *Bulan Ini*, atau *Rentang Tanggal Kustom*.
    - Detail transaksi per nota dan tombol cetak ulang struk.
 
-7. **Offline-First & Sinkronisasi Stok Antarperangkat:**
-   - **IndexedDB** tetap menyimpan data lokal agar kasir dapat digunakan saat offline.
-   - Katalog dan stok produk tersinkron ke Supabase serta perangkat lain saat online; perubahan offline dikirim kembali setelah koneksi pulih.
+7. **Login, Role & Sinkronisasi Stok Antarperangkat:**
+   - Halaman login hanya meminta username dan password; URL dan publishable/anon key dibaca dari konfigurasi build aplikasi.
+   - Supabase Auth menerbitkan dan menyimpan sesi login; akun Owner dapat membuat akun Admin dan kasir.
+   - RLS membatasi data ke toko pengguna. Kasir hanya dapat menyinkronkan perubahan stok; Owner/Admin dapat mengelola produk dan stok.
+   - **IndexedDB** tetap menjadi penyimpanan lokal. Perubahan offline diantrikan dan otomatis disinkronkan saat internet kembali.
    - PWA Service Worker (`sw.js`) dan Manifest (`manifest.json`) mendukung instalasi ke desktop/ponsel.
-   - Menggunakan bundel lokal SheetJS di folder `vendor/`; sinkronisasi Supabase memakai REST API tanpa library CDN tambahan.
+   - Bundel SheetJS tetap lokal di `vendor/`; kredensial service role hanya digunakan di Supabase Edge Functions dan tidak dikirim ke browser.
 
 8. **Backup & Restore Database (JSON):**
    - Unduh seluruh database (produk, transaksi, mutasi stok, pengaturan toko) dalam 1 file `.json`.
@@ -99,16 +101,49 @@ npx serve -l 8085
 ```
 Lalu buka browser Anda di: **`http://localhost:8085/`**
 
-### Menyiapkan sinkronisasi Supabase antarperangkat
+### Menyiapkan login dan sinkronisasi Supabase
 
-1. Buat project di Supabase, lalu buka **SQL Editor** dan jalankan isi [`supabase-schema.sql`](./supabase-schema.sql).
-2. Buat satu akun pengguna melalui **Authentication → Users**. Gunakan akun toko yang sama pada semua perangkat; kebijakan RLS membatasi data ke akun tersebut.
-3. Dari **Project Settings → API**, salin **Project URL** dan **publishable/anon key**. Jangan pernah memakai atau membagikan `service_role` key di aplikasi browser.
-4. Buka aplikasi melalui HTTPS atau `localhost`, masuk ke **Pengaturan Toko**, isi URL, key, email, dan password akun.
-5. Pada perangkat yang memiliki data produk/stok utama, pilih **Kirim stok perangkat ini**. Pada perangkat lain pilih **Ambil / gabungkan stok cloud**. Jika ada produk lokal dengan barcode/kode yang sama, datanya dipasangkan saat penggabungan; produk lokal yang tidak cocok tetap dipertahankan.
-6. Setelah terhubung, perubahan produk, penjualan, restock, dan stock opname akan disinkronkan otomatis. Jika perangkat offline, perubahan disimpan lokal dan menunggu koneksi; sinkronisasi cloud membutuhkan internet.
+1. Jalankan SQL di [`supabase-schema.sql`](./supabase-schema.sql) melalui Supabase **SQL Editor**. Ini menambahkan tabel akun dan kebijakan RLS tanpa menghapus tabel/baris `stock_products` yang sudah ada.
+2. Deploy empat Edge Functions dari folder `supabase/functions/` menggunakan Supabase CLI. `supabase/config.toml` mengatur verifikasi token gateway; setiap function tetap memvalidasi sesi/role di server:
 
-Password tidak disimpan; token login disimpan sementara di sesi browser. Semua perangkat harus menggunakan URL, key, dan akun Supabase yang sama. Pembaruan dari perangkat lain diperiksa berkala (sekitar 8 detik), dan stok terbaru diambil lagi sebelum transaksi online. Karena transaksi tetap bisa dilakukan offline, hindari menjual produk yang sama secara bersamaan dari beberapa perangkat; sinkronisasi ini belum mengunci stok secara atomik antarperangkat.
+   ```powershell
+   supabase link --project-ref PROJECT_REF
+   supabase secrets set OWNER_BOOTSTRAP_SECRET=SECRET_RANDOM_MINIMAL_32_KARAKTER
+   supabase functions deploy login
+   supabase functions deploy bootstrap-owner
+   supabase functions deploy manage-users
+   supabase functions deploy sync-products
+   ```
+
+   `SUPABASE_URL`, `SUPABASE_ANON_KEY`, dan `SUPABASE_SERVICE_ROLE_KEY` disediakan sebagai environment server oleh Supabase. Jangan menaruh service role key di aplikasi, GitHub, atau browser.
+3. Siapkan environment build web `SUPABASE_URL` dan `SUPABASE_PUBLISHABLE_KEY` (atau `SUPABASE_ANON_KEY`; key ini memang public), lalu jalankan:
+
+   ```powershell
+   node scripts/build-supabase-config.js
+   ```
+
+   File [js/supabase-config.js](./js/supabase-config.js) dibuat dari environment build. Jangan meminta pengguna aplikasi mengisi URL/key di pengaturan.
+   Untuk GitHub Pages, isi repository **Settings → Secrets and variables → Actions → Variables** dengan `SUPABASE_URL` dan `SUPABASE_PUBLISHABLE_KEY`, lalu ubah **Settings → Pages → Build and deployment → Source** ke **GitHub Actions**. Workflow `.github/workflows/pages.yml` akan membangun konfigurasi dan deploy situs.
+4. Buat Owner pertama satu kali dengan bootstrap secret. Jika project sudah menyimpan stok dari sistem lama, ambil UUID akun Supabase lama yang menjadi `owner_id`, lalu sertakan sebagai `existingOwnerId`; ini membuat akun Owner baru memakai tenant lama tanpa mengubah baris stok cloud. Contoh PowerShell:
+
+   ```powershell
+   $headers = @{
+     apikey = $env:SUPABASE_ANON_KEY
+     "x-bootstrap-secret" = $env:OWNER_BOOTSTRAP_SECRET
+   }
+   $body = @{
+     username = "owner"
+     password = "PASSWORD_MINIMAL_10_KARAKTER"
+     existingOwnerId = "UUID_OWNER_LAMA"
+   } | ConvertTo-Json
+   Invoke-RestMethod -Method Post `
+     -Uri "$env:SUPABASE_URL/functions/v1/bootstrap-owner" `
+     -Headers $headers -ContentType "application/json" -Body $body
+   ```
+
+   Untuk project baru tanpa data cloud lama, hapus properti `existingOwnerId`. Bootstrap hanya dapat berhasil satu kali; secret hanya berada di server dan terminal administrator.
+5. Login di aplikasi dengan username/password Owner. Owner dapat membuat akun Admin/kasir dan mengubah role, password, atau menonaktifkannya dari **Pengaturan Toko → Pengelolaan Akun**. Admin dapat mengelola produk, stok, restock, laporan, sesi kasir, dan opname; kasir hanya mendapat menu POS.
+6. Login pertama memerlukan internet. Sesi yang pernah login disimpan per perangkat agar POS tetap dapat dibuka offline. Perangkat terikat pada satu toko untuk mencegah data lokal tercampur antar toko. Perubahan lokal akan dikirim saat koneksi kembali dan pembaruan cloud diperiksa berkala. Sinkronisasi stok offline tidak mengunci stok secara atomik antarperangkat; hindari menjual barang yang sama secara bersamaan ketika perangkat offline.
 
 ### Cara 2: Membuka Langsung File HTML
 Cukup klik ganda (double-click) file `index.html` di browser (Google Chrome, Microsoft Edge, Mozilla Firefox, dll).
@@ -131,6 +166,8 @@ web kasir/
 ├── manifest.json              # Konfigurasi PWA (Progressive Web App)
 ├── sw.js                      # Service Worker untuk offline caching
 ├── supabase-schema.sql         # Skema cloud dan kebijakan keamanan RLS
+├── supabase/                   # Edge Functions untuk login, akun, dan sinkronisasi
+├── scripts/                    # Utilitas konfigurasi build environment
 ├── android/                   # Wrapper Android dan jembatan printer BLE/SPP native
 ├── README.md                  # Dokumentasi lengkap aplikasi
 ├── css/
@@ -139,6 +176,7 @@ web kasir/
 ├── js/
 │   ├── app.js                 # Inisialisasi utama, routing sidebar, toast & helper
 │   ├── db.js                  # Engine IndexedDB lokal & transaksi stok
+│   ├── supabase-config.js    # Konfigurasi publik Supabase hasil build environment
 │   ├── supabase-sync.js       # Sinkronisasi produk/stok Supabase antarperangkat
 │   ├── state.js               # Manajemen state global & synthesizer audio Web Audio API
 │   ├── pos.js                 # Logika kasir, scanner buffer, keranjang, & struk

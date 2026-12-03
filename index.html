@@ -5,15 +5,37 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#059669">
-  <meta name="description" content="Aplikasi POS Kasir Toko Kelontong dengan IndexedDB, sinkronisasi stok Supabase, dan SheetJS">
+  <meta name="description" content="POS Toko Qorsya dengan sinkronisasi stok antarperangkat">
   <title>POS Toko Kelontong Qorsya - Kasir & Stok</title>
   <link rel="manifest" href="manifest.json">
   <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
-  <link rel="stylesheet" href="css/style.css?v=20261202.1">
+  <link rel="stylesheet" href="css/style.css?v=20261202.3">
 </head>
 
 <body class="pos-kiosk">
-  <div class="app-wrapper">
+  <section id="loginScreen" class="login-screen" hidden>
+    <form class="login-card" onsubmit="App.handleLogin(event)">
+      <div class="login-brand-mark">Q</div>
+      <p class="login-eyebrow">TOKO QORSYA</p>
+      <h1>Login Toko</h1>
+      <p class="text-sm text-muted mb-3">Masuk untuk membuka aplikasi kasir dan stok.</p>
+      <div class="form-group">
+        <label class="form-label" for="loginUsername">Username</label>
+        <input id="loginUsername" class="form-control" type="text" autocomplete="username" autocapitalize="none"
+          minlength="3" maxlength="32" required>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="loginPassword">Password</label>
+        <input id="loginPassword" class="form-control" type="password" autocomplete="current-password"
+          maxlength="128" required>
+      </div>
+      <p id="loginStatus" class="login-status" role="status" aria-live="polite"></p>
+      <button id="loginSubmitBtn" type="submit" class="btn btn-primary btn-block">Masuk</button>
+      <p class="login-offline-note">Login pertama perlu internet. Setelah pernah login, kasir tetap dapat digunakan offline di perangkat ini.</p>
+    </form>
+  </section>
+
+  <div id="appShell" class="app-wrapper" hidden>
     <!-- ==================== SIDEBAR ==================== -->
     <aside class="app-sidebar">
       <div class="sidebar-brand">
@@ -148,6 +170,11 @@
             <span id="posClockDate"></span>
             <strong id="posClockTime"></strong>
           </div>
+          <div class="signed-in-user">
+            <span id="signedInUsername"></span>
+            <small id="signedInRole"></small>
+          </div>
+          <button type="button" class="btn-icon-topbar" onclick="App.logout()">Keluar</button>
           <!-- Cash Session Status Badge -->
           <div id="cashSessionBadge" class="status-badge status-offline cash-session-badge" onclick="App.switchTab('kasir')" style="cursor:pointer;" title="Pembukaan/Penutupan Toko">
             <span class="status-dot"></span> Toko Belum Dibuka
@@ -782,37 +809,40 @@
         </div>
 
         <div class="card mt-3" style="max-width: 650px;">
-          <h3 class="font-semibold mb-2">Sinkronisasi Stok Antarperangkat (Supabase)</h3>
-          <p class="text-sm text-muted mb-3">
-            Gunakan akun Supabase yang sama di semua perangkat. Perubahan tersimpan lokal saat offline dan dikirim saat koneksi kembali.
-          </p>
-          <div class="form-group">
-            <label class="form-label" for="supabaseProjectUrl">Project URL:</label>
-            <input type="url" id="supabaseProjectUrl" class="form-control" placeholder="https://project-id.supabase.co" autocomplete="url">
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="supabaseAnonKey">Publishable / anon key:</label>
-            <input type="text" id="supabaseAnonKey" class="form-control" placeholder="sb_publishable_... atau anon key" autocomplete="off">
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="supabaseEmail">Email akun Supabase:</label>
-            <input type="email" id="supabaseEmail" class="form-control" autocomplete="username">
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="supabasePassword">Password akun Supabase:</label>
-            <input type="password" id="supabasePassword" class="form-control" autocomplete="current-password">
-          </div>
+          <h3 class="font-semibold mb-2">Sinkronisasi Stok</h3>
+          <p class="text-sm text-muted mb-3">Stok disimpan di perangkat ini dan disinkronkan otomatis ke cloud saat online.</p>
           <div class="form-group">
             <span id="supabaseSyncStatus" class="status-badge status-offline"><span class="status-dot"></span> Belum Terhubung</span>
-            <p id="supabaseSyncDetail" class="text-xs text-muted mt-2">Konfigurasi Supabase untuk mulai berbagi stok.</p>
+            <p id="supabaseSyncDetail" class="text-xs text-muted mt-2"></p>
           </div>
-          <div class="flex gap-2">
-            <button type="button" class="btn btn-primary" onclick="App.connectSupabase('upload')">Kirim stok perangkat ini</button>
-            <button type="button" class="btn btn-secondary" onclick="App.connectSupabase('download')">Ambil / gabungkan stok cloud</button>
-          </div>
-          <p class="text-xs text-muted mt-2">
-            Perangkat pertama: kirim data lokal. Perangkat berikutnya: ambil/gabungkan data cloud. Jangan bagikan service_role key.
-          </p>
+        </div>
+
+        <div id="ownerUsersCard" class="card mt-3" style="max-width: 650px;" hidden>
+          <h3 class="font-semibold mb-2">Pengelolaan Akun</h3>
+          <p class="text-sm text-muted mb-3">Buat akun Admin atau kasir. Akun kasir tidak dapat mengelola akun atau mengubah katalog stok.</p>
+          <form id="createStoreUserForm" onsubmit="App.handleCreateStoreUser(event)">
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label class="form-label" for="newUserUsername">Username</label>
+                <input id="newUserUsername" class="form-control" type="text" minlength="3" maxlength="32"
+                  pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,31}" autocomplete="off" required>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="newUserPassword">Password (min. 10 karakter)</label>
+                <input id="newUserPassword" class="form-control" type="password" minlength="10" maxlength="128"
+                  autocomplete="new-password" required>
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="newUserRole">Role</label>
+              <select id="newUserRole" class="form-control">
+                <option value="cashier">Kasir</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+            <button id="createStoreUserBtn" type="submit" class="btn btn-primary">Buat Akun</button>
+          </form>
+          <div id="storeUsersList" class="mt-3" aria-live="polite"></div>
         </div>
 
         <div class="card mt-3" style="max-width: 650px;">
@@ -1648,6 +1678,7 @@
   <script src="vendor/zxing.min.js"></script>
   <!-- 4. Core POS Modules -->
   <script src="js/db.js"></script>
+  <script src="js/supabase-config.js"></script>
   <script src="js/supabase-sync.js"></script>
   <script src="js/state.js"></script>
   <script src="js/printer.js?v=20261123.9"></script>
@@ -1661,7 +1692,7 @@
   <script src="js/opname.js"></script>
   <script src="js/scanner.js"></script>
   <script src="js/pos-scanner.js"></script>
-  <script src="js/app.js?v=20261202.1"></script>
+  <script src="js/app.js?v=20261202.3"></script>
 </body>
 
 </html>

@@ -3,6 +3,7 @@
  */
 const SupabaseSync = {
   config: null,
+  legacyConfig: null,
   session: null,
   pending: { products: {}, deletedIds: [] },
   lastSyncedAt: null,
@@ -11,25 +12,38 @@ const SupabaseSync = {
   syncing: false,
 
   async init() {
-    this.config = await DB.getSetting('supabase_config', null);
-    this.restorePending();
+    this.config = window.QORSYA_SUPABASE_CONFIG || {};
+    this.legacyConfig = await DB.getSetting('supabase_config', null);
     try {
-      this.session = JSON.parse(sessionStorage.getItem('qorsya_supabase_session') || 'null');
-      if (this.session && this.session.user) {
+      const savedSession = localStorage.getItem('qorsya_supabase_session')
+        || sessionStorage.getItem('qorsya_supabase_session');
+      this.session = JSON.parse(savedSession || 'null');
+      if (this.isAuthenticated()) {
+        localStorage.setItem('qorsya_supabase_session', JSON.stringify(this.session));
+        sessionStorage.removeItem('qorsya_supabase_session');
         this.lastSyncedAt = sessionStorage.getItem(this.cursorStorageKey()) || null;
+        this.restorePending();
+      } else {
+        this.session = null;
       }
     } catch (error) {
+      this.session = null;
+      localStorage.removeItem('qorsya_supabase_session');
       sessionStorage.removeItem('qorsya_supabase_session');
       console.warn('Sesi Supabase lokal tidak dapat dibaca:', error);
     }
 
-    if (this.session && this.config && this.isConfigured()) {
+    if (this.isAuthenticated()) {
       try {
         await this.ensureSyncIds(await DB.getAllProducts());
-        this.startPolling();
-        if (navigator.onLine) {
-          this.setStatus('syncing', 'Menghubungkan ke Supabase...');
-          this.syncNow();
+        if (this.isConfigured()) {
+          this.startPolling();
+          if (navigator.onLine) {
+            this.setStatus('syncing', 'Menghubungkan ke Supabase...');
+            this.syncNow();
+          } else {
+            this.setStatus('offline', 'Perangkat offline. Perubahan stok tetap disimpan lokal.');
+          }
         } else {
           this.setStatus('offline', 'Perangkat offline. Perubahan stok tetap disimpan lokal.');
         }
@@ -37,7 +51,7 @@ const SupabaseSync = {
         this.setStatus('offline', `Sinkronisasi tertunda: ${error.message}`);
       }
     } else {
-      this.setStatus('offline', 'Supabase belum dikonfigurasi pada perangkat ini.');
+      this.setStatus('offline', 'Silakan login untuk mengakses toko.');
     }
     window.addEventListener('online', () => this.syncNow());
     window.addEventListener('offline', () => {
@@ -46,15 +60,35 @@ const SupabaseSync = {
   },
 
   isConfigured() {
-    return Boolean(this.config && this.config.url && this.config.anonKey && this.config.email);
+    return Boolean(this.config && this.config.url && this.config.anonKey);
+  },
+
+  isAuthenticated() {
+    const metadata = this.session && this.session.user && this.session.user.app_metadata;
+    const boundStoreId = localStorage.getItem('qorsya_bound_store_id');
+    return Boolean(
+      this.session &&
+      this.session.access_token &&
+      this.session.refresh_token &&
+      metadata &&
+      metadata.owner_id &&
+      boundStoreId === metadata.owner_id &&
+      ['owner', 'admin', 'cashier'].includes(metadata.role)
+    );
+  },
+
+  hasRole(...roles) {
+    return this.isAuthenticated() && roles.includes(this.session.user.app_metadata.role);
   },
 
   restorePending() {
     try {
-      this.pending = JSON.parse(localStorage.getItem(this.pendingStorageKey()) || '{"products":{},"deletedIds":[]}');
+      const stored = JSON.parse(localStorage.getItem(this.pendingStorageKey()) || '{"products":{},"deletedIds":[]}');
+      this.pending = stored;
       if (!this.pending || typeof this.pending !== 'object') throw new Error('Format antrean tidak valid.');
       this.pending.products = this.pending.products || {};
       this.pending.deletedIds = this.pending.deletedIds || [];
+      this.migrateLegacyPending();
     } catch (error) {
       console.error('Antrean sinkronisasi Supabase rusak:', error);
       this.pending = { products: {}, deletedIds: [] };
@@ -67,8 +101,20 @@ const SupabaseSync = {
   },
 
   pendingStorageKey() {
-    const email = this.config && this.config.email ? this.config.email.trim().toLowerCase() : 'unconfigured';
-    return `qorsya_supabase_pending:${encodeURIComponent(email)}`;
+    return `qorsya_supabase_pending:${this.ownerId || 'unconfigured'}`;
+  },
+
+  migrateLegacyPending() {
+    const legacyEmail = this.legacyConfig && this.legacyConfig.email;
+    if (!legacyEmail || !this.ownerId) return;
+    const migrationKey = `qorsya_supabase_pending_migrated:${this.ownerId}`;
+    if (localStorage.getItem(migrationKey)) return;
+    const legacyKey = `qorsya_supabase_pending:${encodeURIComponent(legacyEmail.trim().toLowerCase())}`;
+    const legacy = JSON.parse(localStorage.getItem(legacyKey) || '{"products":{},"deletedIds":[]}');
+    this.pending.products = { ...legacy.products, ...this.pending.products };
+    this.pending.deletedIds = [...new Set([...(legacy.deletedIds || []), ...this.pending.deletedIds])];
+    this.persistPending();
+    localStorage.setItem(migrationKey, 'true');
   },
 
   setStatus(status, detail) {
@@ -79,57 +125,90 @@ const SupabaseSync = {
       badge.innerHTML = `<span class="status-dot"></span> ${status === 'connected' ? 'Supabase Terhubung' : status === 'syncing' ? 'Menyinkronkan...' : 'Belum Terhubung'}`;
     }
     if (text) text.textContent = detail || '';
-  },
-
-  async saveConfig(config) {
-    const url = (config.url || '').trim().replace(/\/+$/, '');
-    const anonKey = (config.anonKey || '').trim();
-    const email = (config.email || '').trim();
-    if (!/^https:\/\/[^/]+$/.test(url)) throw new Error('URL Supabase harus berupa https://project-id.supabase.co.');
-    if (!anonKey || !email) throw new Error('Anon key dan email akun Supabase wajib diisi.');
-
-    const previousEmail = this.config && this.config.email;
-    this.config = { url, anonKey, email };
-    if (previousEmail && previousEmail.toLowerCase() !== email.toLowerCase()) {
-      this.restorePending();
+    const loginStatus = document.getElementById('loginStatus');
+    if (loginStatus && status !== 'connected') {
+      loginStatus.classList.remove('login-error');
+      loginStatus.textContent = detail || '';
     }
-    await DB.saveSetting('supabase_config', this.config);
   },
 
-  async connect(config, password, mode) {
-    await this.saveConfig(config);
-    if (!password) throw new Error('Masukkan password akun Supabase.');
+  async login(username, password) {
+    if (!this.isConfigured()) throw new Error('Konfigurasi Supabase aplikasi belum tersedia.');
+    const cleanUsername = String(username || '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{2,31}$/.test(cleanUsername)) {
+      throw new Error('Masukkan username yang valid.');
+    }
+    if (!password) throw new Error('Masukkan password.');
     clearInterval(this.pollTimer);
     this.session = null;
-    sessionStorage.removeItem('qorsya_supabase_session');
-    await this.ensureSyncIds(await DB.getAllProducts());
-
-    const response = await this.fetchWithTimeout(`${this.config.url}/auth/v1/token?grant_type=password`, {
+    localStorage.removeItem('qorsya_supabase_session');
+    const response = await this.fetchWithTimeout(`${this.config.url}/functions/v1/login`, {
       method: 'POST',
       headers: { apikey: this.config.anonKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: this.config.email, password })
+      body: JSON.stringify({ username: cleanUsername, password })
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.msg || result.message || result.error_description || 'Login Supabase gagal.');
+    if (!response.ok) throw new Error(result.error || 'Username atau password salah.');
+    const ownerId = result.user && result.user.app_metadata && result.user.app_metadata.owner_id;
+    const boundStoreId = localStorage.getItem('qorsya_bound_store_id');
+    if (!ownerId || (boundStoreId && boundStoreId !== ownerId)) {
+      if (result.access_token) {
+        try {
+          await this.fetchWithTimeout(`${this.config.url}/auth/v1/logout?scope=local`, {
+            method: 'POST',
+            headers: {
+              apikey: this.config.anonKey,
+              Authorization: `Bearer ${result.access_token}`
+            }
+          });
+        } catch (error) {
+          console.warn('Sesi login toko lain tidak dapat dicabut:', error);
+        }
+      }
+      throw new Error(boundStoreId
+        ? 'Perangkat ini sudah terhubung ke toko lain. Gunakan perangkat khusus untuk setiap toko.'
+        : 'Akun toko tidak valid.');
+    }
 
+    localStorage.setItem('qorsya_bound_store_id', ownerId);
     this.setSession(result);
+    this.restorePending();
     this.lastSyncedAt = null;
     sessionStorage.removeItem(this.cursorStorageKey());
-    this.setStatus('syncing', mode === 'upload' ? 'Mengirim data produk dan stok perangkat ini.' : 'Mengambil data produk dan stok bersama.');
-    if (mode === 'upload') {
-      const products = await this.ensureSyncIds(await DB.getAllProducts());
-      await this.writeRows(products.map(product => this.productRow(product)));
-      products.forEach(product => delete this.pending.products[product.syncId]);
-      this.persistPending();
-    }
-    await this.refreshProducts();
-    await this.flushPending();
+    await this.ensureSyncIds(await DB.getAllProducts());
     this.startPolling();
-    if (!Object.keys(this.pending.products).length && !this.pending.deletedIds.length) {
-      this.setStatus('connected', 'Katalog dan stok tersinkron otomatis setiap beberapa detik.');
-    } else {
-      this.setStatus('offline', 'Sebagian perubahan masih menunggu pengiriman.');
+    try {
+      await this.syncNow();
+      await this.reconcileLocalProducts();
+      await this.flushPending();
+    } catch (error) {
+      this.setStatus('offline', `Login berhasil; sinkronisasi akan dicoba kembali: ${error.message}`);
+      console.error('Sinkronisasi awal setelah login gagal:', error);
     }
+    return this.session;
+  },
+
+  async logout() {
+    const token = this.session && this.session.access_token;
+    if (token && this.isConfigured() && navigator.onLine) {
+      try {
+        await this.fetchWithTimeout(`${this.config.url}/auth/v1/logout?scope=local`, {
+          method: 'POST',
+          headers: {
+            apikey: this.config.anonKey,
+            Authorization: `Bearer ${token}`
+          }
+        });
+      } catch (error) {
+        console.warn('Sesi cloud tidak dapat dicabut saat logout:', error);
+      }
+    }
+    clearInterval(this.pollTimer);
+    clearTimeout(this.flushTimer);
+    this.session = null;
+    localStorage.removeItem('qorsya_supabase_session');
+    sessionStorage.removeItem('qorsya_supabase_session');
+    this.setStatus('offline', 'Silakan login untuk mengakses toko.');
   },
 
   setSession(session) {
@@ -139,7 +218,7 @@ const SupabaseSync = {
       expires_at: Date.now() + (Number(session.expires_in) || 3600) * 1000,
       user: session.user
     };
-    sessionStorage.setItem('qorsya_supabase_session', JSON.stringify(this.session));
+    localStorage.setItem('qorsya_supabase_session', JSON.stringify(this.session));
     this.lastSyncedAt = sessionStorage.getItem(this.cursorStorageKey()) || null;
   },
 
@@ -159,31 +238,48 @@ const SupabaseSync = {
     const result = await response.json();
     if (!response.ok) {
       this.session = null;
-      sessionStorage.removeItem('qorsya_supabase_session');
+      localStorage.removeItem('qorsya_supabase_session');
+      if (typeof App !== 'undefined') App.requireLogin('Sesi berakhir. Silakan login kembali saat online.');
       throw new Error(result.msg || result.message || 'Sesi Supabase berakhir. Hubungkan ulang akun.');
     }
     this.setSession(result);
     return this.session.access_token;
   },
 
-  async request(path, options = {}) {
-    if (!this.config || !this.session) throw new Error('Hubungkan akun Supabase terlebih dahulu.');
+  async invokeFunction(name, payload) {
+    if (!this.isConfigured() || !this.session) throw new Error('Sesi login tidak valid.');
     const token = await this.getAccessToken();
-    const response = await this.fetchWithTimeout(`${this.config.url}${path}`, {
-      ...options,
+    const response = await this.fetchWithTimeout(`${this.config.url}/functions/v1/${name}`, {
+      method: 'POST',
       headers: {
         apikey: this.config.anonKey,
         Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        ...(options.headers || {})
-      }
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
     });
-    const responseText = await response.text();
-    const result = responseText ? JSON.parse(responseText) : null;
-    if (!response.ok) {
-      throw new Error((result && (result.message || result.msg || result.error)) || `Permintaan Supabase gagal (${response.status}).`);
+    const result = await response.json();
+    if (response.status === 401 && typeof App !== 'undefined') {
+      await App.requireLogin('Akun tidak aktif atau sesi berakhir. Silakan login kembali saat online.');
     }
+    if (!response.ok) throw new Error(result.error || `Permintaan Supabase gagal (${response.status}).`);
     return result;
+  },
+
+  async listUsers() {
+    if (!this.hasRole('owner')) throw new Error('Hanya Owner yang dapat mengelola akun.');
+    const result = await this.invokeFunction('manage-users', { action: 'list' });
+    return result.users || [];
+  },
+
+  async createUser(account) {
+    if (!this.hasRole('owner')) throw new Error('Hanya Owner yang dapat mengelola akun.');
+    return this.invokeFunction('manage-users', { action: 'create', ...account });
+  },
+
+  async updateUser(account) {
+    if (!this.hasRole('owner')) throw new Error('Hanya Owner yang dapat mengelola akun.');
+    return this.invokeFunction('manage-users', { action: 'update', ...account });
   },
 
   async fetchWithTimeout(url, options = {}) {
@@ -200,7 +296,18 @@ const SupabaseSync = {
   },
 
   get ownerId() {
-    return this.session && this.session.user ? this.session.user.id : '';
+    const user = this.session && this.session.user;
+    return user && user.app_metadata ? user.app_metadata.owner_id || '' : '';
+  },
+
+  get username() {
+    const metadata = this.session && this.session.user && this.session.user.app_metadata;
+    return metadata ? metadata.username || '' : '';
+  },
+
+  get role() {
+    const metadata = this.session && this.session.user && this.session.user.app_metadata;
+    return metadata ? metadata.role || '' : '';
   },
 
   async ensureSyncIds(products) {
@@ -246,10 +353,9 @@ const SupabaseSync = {
     if (!rows.length) return;
     const batchSize = 500;
     for (let offset = 0; offset < rows.length; offset += batchSize) {
-      await this.request('/rest/v1/stock_products?on_conflict=owner_id,sync_id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify(rows.slice(offset, offset + batchSize))
+      await this.invokeFunction('sync-products', {
+        action: 'upsert',
+        rows: rows.slice(offset, offset + batchSize)
       });
     }
   },
@@ -257,16 +363,39 @@ const SupabaseSync = {
   async fetchProductRows(since = null) {
     const batchSize = 500;
     const rows = [];
-    const updatedFilter = since ? `&updated_at=gte.${encodeURIComponent(since)}&order=updated_at.asc,sync_id.asc` : '';
     for (let offset = 0; ; offset += batchSize) {
-      const page = await this.request(
-        `/rest/v1/stock_products?select=sync_id,data,deleted,updated_at&owner_id=eq.${encodeURIComponent(this.ownerId)}${updatedFilter}`,
-        { headers: { Range: `${offset}-${offset + batchSize - 1}`, 'Range-Unit': 'items' } }
-      );
-      if (!Array.isArray(page)) throw new Error('Supabase mengirim format daftar produk yang tidak valid.');
-      rows.push(...page);
-      if (page.length < batchSize) return rows;
+      const result = await this.invokeFunction('sync-products', {
+        action: 'list',
+        since,
+        offset,
+        limit: batchSize
+      });
+      if (!Array.isArray(result.rows)) throw new Error('Supabase mengirim format daftar produk yang tidak valid.');
+      rows.push(...result.rows);
+      if (result.rows.length < batchSize) return rows;
     }
+  },
+
+  async reconcileLocalProducts() {
+    if (!this.session || !navigator.onLine) return;
+    if (this.role === 'cashier') return;
+    const cloudRows = await this.fetchProductRows();
+    const cloudIds = new Set(cloudRows.map(row => row.sync_id));
+    const cloudBarcodes = new Set(cloudRows
+      .filter(row => !row.deleted && row.data && row.data.barcode)
+      .map(row => String(row.data.barcode).trim().toLowerCase()));
+    const cloudCodes = new Set(cloudRows
+      .filter(row => !row.deleted && row.data && row.data.code)
+      .map(row => String(row.data.code).trim().toLowerCase()));
+    const localProducts = await DB.getAllProducts();
+    const localOnly = localProducts.filter(product => {
+      if (this.pending.deletedIds.includes(product.syncId)) return false;
+      if (cloudIds.has(product.syncId)) return false;
+      const barcode = String(product.barcode || '').trim().toLowerCase();
+      const code = String(product.code || '').trim().toLowerCase();
+      return !(barcode && cloudBarcodes.has(barcode)) && !(code && cloudCodes.has(code));
+    });
+    await this.writeRows(localOnly.map(product => this.productRow(product)));
   },
 
   queueProducts(products, deletedSyncIds = []) {

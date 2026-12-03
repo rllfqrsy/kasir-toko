@@ -1,1 +1,3 @@
 test/test_350_products.xlsx
+dist/
+supabase/.temp/
