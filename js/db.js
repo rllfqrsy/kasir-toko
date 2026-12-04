@@ -1,10 +1,13 @@
 /**
  * Database Layer for Toko Kelontong POS using IndexedDB
  * Handles Products, Transactions, Stock Logs, and Store Settings.
+ *
+ * v3: Multi-price tiers (ketengan/ecer/grosir) dengan konversi satuan ke stok utama.
+ *     Semua harga di-snapshot di transaksi agar riwayat tidak terpengaruh perubahan harga.
  */
 const DB = {
   dbName: 'TokoKelontongPOS_DB',
-  dbVersion: 2,
+  dbVersion: 3,
   _db: null,
 
   async init() {
@@ -15,6 +18,7 @@ const DB = {
 
       request.onupgradeneeded = (event) => {
         const db = event.target.result;
+        const oldVersion = event.oldVersion;
 
         // 1. Products Store
         if (!db.objectStoreNames.contains('products')) {
@@ -48,18 +52,34 @@ const DB = {
           db.createObjectStore('settings', { keyPath: 'key' });
         }
 
-        // 5. Cash Drawer Sessions (Pembukaan & Penutupan Toko)
+        // 5. Cash Drawer Sessions
         if (!db.objectStoreNames.contains('cash_sessions')) {
           const csStore = db.createObjectStore('cash_sessions', { keyPath: 'id', autoIncrement: true });
           csStore.createIndex('date', 'date', { unique: false });
           csStore.createIndex('status', 'status', { unique: false });
         }
 
-        // 6. Stock Opname (Pengecekan Fisik Barang)
+        // 6. Stock Opname
         if (!db.objectStoreNames.contains('stock_opname')) {
           const soStore = db.createObjectStore('stock_opname', { keyPath: 'id', autoIncrement: true });
           soStore.createIndex('date', 'date', { unique: false });
           soStore.createIndex('status', 'status', { unique: false });
+        }
+
+        // ── MIGRASI v2 → v3: inject field prices[] ke semua produk lama ──────
+        if (oldVersion < 3 && db.objectStoreNames.contains('products')) {
+          const tx = event.target.transaction;
+          const store = tx.objectStore('products');
+          store.openCursor().onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const p = cursor.value;
+            if (!p.prices || !Array.isArray(p.prices) || p.prices.length === 0) {
+              p.prices = DB._buildDefaultPrices(p);
+            }
+            cursor.update(p);
+            cursor.continue();
+          };
         }
       };
 
@@ -80,6 +100,83 @@ const DB = {
       await this.init();
     }
     return this._db;
+  },
+
+  // ─────────────────────────────────────────────────────────────
+  // MULTI-PRICE HELPERS
+  // ─────────────────────────────────────────────────────────────
+
+  /**
+   * Bangun prices[] default dari field lama (kompatibel backward).
+   * Selalu 3 tier: ketengan, ecer, grosir.
+   * unitQty = jumlah unit ketengan per 1 unit tier ini.
+   * Stok utama (product.stock) selalu dalam satuan ketengan.
+   */
+  _buildDefaultPrices(p) {
+    const ketenganUnit = p.unit || 'Pcs';
+    const grosirUnit   = p.wholesaleUnit || 'Grosir';
+    const grosirQty    = Math.max(1, Math.floor(Number(p.wholesaleUnitQty) || 1));
+    const eceranQty    = grosirQty > 1 ? Math.max(1, Math.round(grosirQty / 2)) : 1;
+
+    return [
+      {
+        type:      'ketengan',
+        label:     'Ketengan',
+        unit:      ketenganUnit,
+        unitQty:   1,                          // 1 unit ketengan = 1 stok
+        buyPrice:  Number(p.buyPrice)  || 0,
+        sellPrice: Number(p.sellPrice) || 0
+      },
+      {
+        type:      'ecer',
+        label:     'Ecer',
+        unit:      eceranQty > 1 ? `${eceranQty} ${ketenganUnit}` : ketenganUnit,
+        unitQty:   eceranQty,
+        buyPrice:  Math.round((Number(p.buyPrice)  || 0) * eceranQty),
+        sellPrice: Math.round((Number(p.sellPrice) || 0) * eceranQty)
+      },
+      {
+        type:      'grosir',
+        label:     'Grosir',
+        unit:      grosirUnit,
+        unitQty:   grosirQty,
+        buyPrice:  Number(p.wholesaleSellPrice) > 0
+                     ? Math.round((Number(p.buyPrice) || 0) * grosirQty)
+                     : Math.round((Number(p.buyPrice) || 0) * grosirQty),
+        sellPrice: Number(p.wholesaleSellPrice) > 0
+                     ? Number(p.wholesaleSellPrice)
+                     : Math.round((Number(p.sellPrice) || 0) * grosirQty)
+      }
+    ];
+  },
+
+  /**
+   * Pastikan prices[] valid: selalu ada 3 tier, semua field lengkap.
+   * Jika tier hilang, buat dari ketengan.
+   */
+  _normalizePrices(prices, fallbackProduct) {
+    const types = ['ketengan', 'ecer', 'grosir'];
+    const defaults = this._buildDefaultPrices(fallbackProduct || {});
+    const map = new Map((prices || []).map(t => [t.type, t]));
+
+    return types.map((type, i) => {
+      const def = defaults[i];
+      const existing = map.get(type) || {};
+      return {
+        type,
+        label:     existing.label     || def.label,
+        unit:      (existing.unit     || def.unit  || '').trim() || def.unit,
+        unitQty:   Math.max(1, Math.floor(Number(existing.unitQty)   || def.unitQty   || 1)),
+        buyPrice:  Math.max(0,           Number(existing.buyPrice)  ?? def.buyPrice  ?? 0),
+        sellPrice: Math.max(0,           Number(existing.sellPrice) ?? def.sellPrice ?? 0)
+      };
+    });
+  },
+
+  /** Ambil satu tier harga berdasarkan type string */
+  getPriceTier(product, priceType = 'ketengan') {
+    const prices = product.prices || this._buildDefaultPrices(product);
+    return prices.find(p => p.type === priceType) || prices[0];
   },
 
   async queueProductSync(products, deletedSyncIds = []) {
@@ -197,30 +294,35 @@ const DB = {
     const now = new Date().toISOString();
     const minStock = Math.max(0, product.minStock === undefined ? 5 : Number(product.minStock) || 0);
 
+    // Bangun atau normalisasi prices[]
+    const prices = this._normalizePrices(product.prices, product);
+
     const record = {
       barcode: validated.barcode,
       code: validated.code,
       name: (product.name || '').trim(),
       category: (product.category || 'Umum').trim(),
-      unit: (product.unit || 'Pcs').trim(),
-      buyPrice: Number(product.buyPrice) || 0,
-      sellPrice: Number(product.sellPrice) || 0,
-      wholesaleSellPrice: Math.max(0, Number(product.wholesaleSellPrice) || 0),
-      wholesaleMinQty: Math.max(1, Math.floor(Number(product.wholesaleMinQty) || 1)),
+      // unit & harga utama selalu sinkron dengan tier ketengan
+      unit:      prices[0].unit,
+      buyPrice:  prices[0].buyPrice,
+      sellPrice: prices[0].sellPrice,
+      // Field lama untuk kompatibilitas (grosir = tier ke-3)
+      wholesaleSellPrice: prices[2].sellPrice,
+      wholesaleMinQty:    Math.max(1, Math.floor(Number(product.wholesaleMinQty) || 1)),
+      wholesaleUnit:      prices[2].unit,
+      wholesaleUnitQty:   prices[2].unitQty,
+      // Multi-price tiers
+      prices,
       stock: Number(product.stock) || 0,
       minStock,
-      wholesaleStock: Math.max(0, Math.floor(Number(product.wholesaleStock) || 0)),
-      wholesaleUnit: (product.wholesaleUnit || '').trim() || 'Grosir',
-      wholesaleUnitQty: Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1)),
+      wholesaleStock: 0,          // dihapus — stok hanya satu (ketengan)
       retailTargetStock: Math.max(minStock + 1, Number(product.retailTargetStock) || minStock + 1),
       syncId: typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined,
       createdAt: now,
       updatedAt: now
     };
 
-    if (!record.name) {
-      throw new Error('Nama produk tidak boleh kosong!');
-    }
+    if (!record.name) throw new Error('Nama produk tidak boleh kosong!');
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'stock_logs'], 'readwrite');
@@ -231,8 +333,6 @@ const DB = {
       addReq.onsuccess = (e) => {
         const newId = e.target.result;
         record.id = newId;
-
-        // Log initial stock if > 0
         if (record.stock > 0) {
           lStore.add({
             productId: newId,
@@ -241,40 +341,22 @@ const DB = {
             qtyChange: record.stock,
             stockBefore: 0,
             stockAfter: record.stock,
+            unit: record.unit,
             reference: 'Stok Awal Produk Baru',
-            date: now
-          });
-        }
-        if (record.wholesaleStock > 0) {
-          lStore.add({
-            productId: newId,
-            productName: record.name,
-            type: 'INITIAL',
-            stockType: 'WHOLESALE',
-            qtyChange: record.wholesaleStock,
-            stockBefore: 0,
-            stockAfter: record.wholesaleStock,
-            unit: record.wholesaleUnit,
-            reference: 'Stok Grosir Awal Produk Baru',
             date: now
           });
         }
       };
 
-      tx.oncomplete = () => {
-        this.queueProductSync([record]);
-        resolve(record);
-      };
-      tx.onerror = () => reject(tx.error);
+      tx.oncomplete = () => { this.queueProductSync([record]); resolve(record); };
+      tx.onerror   = () => reject(tx.error);
     });
   },
 
   async updateProduct(id, updates) {
     id = Number(id);
     const existing = await this.getProductById(id);
-    if (!existing) {
-      throw new Error(`Produk dengan ID ${id} tidak ditemukan!`);
-    }
+    if (!existing) throw new Error(`Produk dengan ID ${id} tidak ditemukan!`);
 
     const merged = { ...existing, ...updates };
     const validated = await this.validateProductIdentity(merged, id);
@@ -283,43 +365,39 @@ const DB = {
       ? Math.max(0, Number(updates.minStock) || 0)
       : Math.max(0, Number(existing.minStock) || 5);
 
+    // Normalisasi prices[]
+    const rawPrices = updates.prices || existing.prices;
+    const prices = this._normalizePrices(rawPrices, { ...existing, ...updates });
+
     const record = {
       ...merged,
-      id: id,
+      id,
       syncId: existing.syncId || (typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined),
       barcode: validated.barcode,
       code: validated.code,
       name: (updates.name !== undefined ? updates.name : existing.name).trim(),
       category: (updates.category !== undefined ? updates.category : existing.category).trim(),
-      unit: (updates.unit !== undefined ? updates.unit : existing.unit).trim(),
-      buyPrice: updates.buyPrice !== undefined ? Number(updates.buyPrice) : existing.buyPrice,
-      sellPrice: updates.sellPrice !== undefined ? Number(updates.sellPrice) : existing.sellPrice,
-      wholesaleSellPrice: updates.wholesaleSellPrice !== undefined
-        ? Math.max(0, Number(updates.wholesaleSellPrice) || 0)
-        : Number(existing.wholesaleSellPrice) || 0,
+      // unit & harga utama sinkron dengan tier ketengan
+      unit:      prices[0].unit,
+      buyPrice:  prices[0].buyPrice,
+      sellPrice: prices[0].sellPrice,
+      wholesaleSellPrice: prices[2].sellPrice,
+      wholesaleUnit:      prices[2].unit,
+      wholesaleUnitQty:   prices[2].unitQty,
       wholesaleMinQty: updates.wholesaleMinQty !== undefined
         ? Math.max(1, Math.floor(Number(updates.wholesaleMinQty) || 1))
         : Math.max(1, Math.floor(Number(existing.wholesaleMinQty) || 1)),
+      prices,
       stock: updates.stock !== undefined ? Number(updates.stock) : existing.stock,
       minStock,
-      wholesaleStock: updates.wholesaleStock !== undefined
-        ? Math.max(0, Math.floor(Number(updates.wholesaleStock) || 0))
-        : Number(existing.wholesaleStock) || 0,
-      wholesaleUnit: updates.wholesaleUnit !== undefined
-        ? (updates.wholesaleUnit || '').trim() || 'Grosir'
-        : existing.wholesaleUnit || 'Grosir',
-      wholesaleUnitQty: updates.wholesaleUnitQty !== undefined
-        ? Math.max(1, Math.floor(Number(updates.wholesaleUnitQty) || 1))
-        : Math.max(1, Math.floor(Number(existing.wholesaleUnitQty) || 1)),
+      wholesaleStock: 0,
       retailTargetStock: updates.retailTargetStock !== undefined
         ? Math.max(minStock + 1, Number(updates.retailTargetStock) || minStock + 1)
         : Math.max(minStock + 1, Number(existing.retailTargetStock) || minStock + 1),
       updatedAt: now
     };
 
-    if (!record.name) {
-      throw new Error('Nama produk tidak boleh kosong!');
-    }
+    if (!record.name) throw new Error('Nama produk tidak boleh kosong!');
 
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
@@ -327,44 +405,21 @@ const DB = {
       const pStore = tx.objectStore('products');
       const lStore = tx.objectStore('stock_logs');
 
-      // Check if stock was directly edited
       if (updates.stock !== undefined && record.stock !== (Number(existing.stock) || 0)) {
         const diff = record.stock - (Number(existing.stock) || 0);
         lStore.add({
-          productId: id,
-          productName: record.name,
-          type: 'ADJUSTMENT',
-          qtyChange: diff,
-          stockBefore: existing.stock,
-          stockAfter: record.stock,
+          productId: id, productName: record.name,
+          type: 'ADJUSTMENT', qtyChange: diff,
+          stockBefore: existing.stock, stockAfter: record.stock,
           unit: record.unit,
           reference: updates.adjustmentReason || 'Penyesuaian Manual',
           date: now
         });
       }
-      if (updates.wholesaleStock !== undefined && record.wholesaleStock !== (Number(existing.wholesaleStock) || 0)) {
-        const previousWholesaleStock = Number(existing.wholesaleStock) || 0;
-        lStore.add({
-          productId: id,
-          productName: record.name,
-          type: 'ADJUSTMENT',
-          stockType: 'WHOLESALE',
-          qtyChange: record.wholesaleStock - previousWholesaleStock,
-          stockBefore: previousWholesaleStock,
-          stockAfter: record.wholesaleStock,
-          unit: record.wholesaleUnit,
-          reference: updates.adjustmentReason || 'Penyesuaian Stok Grosir Manual',
-          date: now
-        });
-      }
 
       pStore.put(record);
-
-      tx.oncomplete = () => {
-        this.queueProductSync([record]);
-        resolve(record);
-      };
-      tx.onerror = () => reject(tx.error);
+      tx.oncomplete = () => { this.queueProductSync([record]); resolve(record); };
+      tx.onerror   = () => reject(tx.error);
     });
   },
 
@@ -387,52 +442,16 @@ const DB = {
   // TRANSACTIONS & SALES CHECKOUT (ATOMIC STOCK DEDUCTION)
   // -------------------------------------------------------------
 
-  planRetailStock(product, requestedQty) {
-    let retailStock = Math.max(0, Number(product.stock) || 0);
-    let wholesaleStock = Math.max(0, Number(product.wholesaleStock) || 0);
-    const minStock = Math.max(0, Number(product.minStock) || 0);
-    const targetStock = Math.max(minStock + 1, Number(product.retailTargetStock) || minStock + 1);
-    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
-    const movements = [];
-
-    const transferToRetail = (target, when) => {
-      const packageCount = Math.min(
-        wholesaleStock,
-        Math.ceil(Math.max(0, target - retailStock) / unitsPerWholesale)
-      );
-      if (packageCount <= 0) return;
-
-      const retailBefore = retailStock;
-      const wholesaleBefore = wholesaleStock;
-      retailStock += packageCount * unitsPerWholesale;
-      wholesaleStock -= packageCount;
-      movements.push({
-        qty: packageCount * unitsPerWholesale,
-        stockBefore: retailBefore,
-        stockAfter: retailStock,
-        wholesaleQty: packageCount,
-        wholesaleStockBefore: wholesaleBefore,
-        wholesaleStockAfter: wholesaleStock,
-        when
-      });
-    };
-
-    if (retailStock <= minStock) transferToRetail(targetStock, 'BEFORE_SALE');
-    while (retailStock < requestedQty && wholesaleStock > 0) {
-      const previousStock = retailStock;
-      transferToRetail(Math.max(targetStock, requestedQty), 'BEFORE_SALE');
-      if (retailStock === previousStock) break;
-    }
-
-    if (retailStock < requestedQty) {
-      return { canFulfill: false, retailStock: product.stock, wholesaleStock: product.wholesaleStock, movements: [] };
-    }
-
-    const saleStockBefore = retailStock;
-    retailStock -= requestedQty;
-    if (retailStock <= minStock) transferToRetail(targetStock, 'AFTER_SALE');
-
-    return { canFulfill: true, retailStock, wholesaleStock, saleStockBefore, movements };
+  /**
+   * planStockDeduction: hitung pengurangan stok (dalam satuan ketengan) untuk qty item
+   * dengan priceType tertentu.
+   * Returns: { canFulfill, stockUnitsNeeded, stockBefore, stockAfter }
+   */
+  planStockDeduction(product, qty, unitQty) {
+    const stock = Math.max(0, Number(product.stock) || 0);
+    const needed = qty * Math.max(1, Math.floor(unitQty || 1));
+    if (stock < needed) return { canFulfill: false, needed, stock };
+    return { canFulfill: true, needed, stockBefore: stock, stockAfter: stock - needed };
   },
 
   async createTransaction(orderData) {
@@ -444,200 +463,160 @@ const DB = {
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['transactions', 'products', 'stock_logs'], 'readwrite');
-      const txStore = tx.objectStore('transactions');
-      const pStore = tx.objectStore('products');
+      const txStore  = tx.objectStore('transactions');
+      const pStore   = tx.objectStore('products');
       const logStore = tx.objectStore('stock_logs');
-      let stockValidationComplete = false;
-      let stockValidationFailed = false;
-      let validationError = null;
-      const requestedByProduct = new Map();
-      const stockPlans = new Map();
 
+      let failed = false;
+      let failMsg = null;
+
+      // Kelompokkan item per productId → hitung total stok ketengan yang dibutuhkan
+      const needsByProduct = new Map(); // productId → totalUnitKetengan
       (orderData.items || []).forEach(item => {
-        const productId = Number(item.productId);
-        const qty = Math.max(0, Number(item.qty) || 0);
-        requestedByProduct.set(productId, (requestedByProduct.get(productId) || 0) + qty);
+        const pid    = Number(item.productId);
+        const qty    = Math.max(0, Number(item.qty) || 0);
+        const uQty   = Math.max(1, Math.floor(Number(item.unitQty) || 1));
+        const needed = qty * uQty;
+        needsByProduct.set(pid, (needsByProduct.get(pid) || 0) + needed);
       });
 
-      const productIds = [...requestedByProduct.keys()];
-      let pendingReads = productIds.length;
+      const productIds = [...needsByProduct.keys()];
+      let pending = productIds.length;
+      const productMap = new Map(); // productId → product record
 
-      if (pendingReads === 0) {
+      if (pending === 0) {
         tx.abort();
         reject(new Error('Keranjang tidak memiliki produk yang valid!'));
         return;
       }
 
-      productIds.forEach(productId => {
-        const getReq = pStore.get(productId);
-        getReq.onsuccess = () => {
-          const prod = getReq.result;
-          const requestedQty = requestedByProduct.get(productId);
+      productIds.forEach(pid => {
+        const req = pStore.get(pid);
+        req.onsuccess = () => {
+          const prod = req.result;
+          const needed = needsByProduct.get(pid);
           if (!prod) {
-            stockValidationFailed = true;
-            validationError = `Produk dengan ID ${productId} tidak ditemukan!`;
-          } else if (requestedQty <= 0) {
-            stockValidationFailed = true;
-            validationError = `Jumlah produk "${prod.name}" tidak valid!`;
+            failed = true; failMsg = `Produk ID ${pid} tidak ditemukan!`;
+          } else if (Number(prod.stock) < needed) {
+            failed = true;
+            failMsg = `Stok "${prod.name}" tidak cukup. Tersisa ${prod.stock} ${prod.unit}, dibutuhkan ${needed} ${prod.unit}.`;
           } else {
-            const plan = this.planRetailStock(prod, requestedQty);
-            if (!plan.canFulfill) {
-              stockValidationFailed = true;
-              validationError = `Stok "${prod.name}" tidak cukup. Eceran tersisa ${Number(prod.stock) || 0}, grosir tersisa ${Number(prod.wholesaleStock) || 0}!`;
-            } else {
-              stockPlans.set(productId, { product: prod, requestedQty, ...plan });
-            }
+            productMap.set(pid, prod);
           }
-
-          pendingReads--;
-          if (pendingReads === 0) {
-            stockValidationComplete = true;
-            if (stockValidationFailed) {
-              tx.abort();
-            } else {
-              processCheckout();
-            }
+          pending--;
+          if (pending === 0) {
+            if (failed) { tx.abort(); return; }
+            processCheckout();
           }
         };
-        getReq.onerror = () => {
-          pendingReads--;
-          stockValidationFailed = true;
-          validationError = 'Gagal memeriksa stok produk!';
-          if (pendingReads === 0) tx.abort();
-        };
+        req.onerror = () => { pending--; failed = true; failMsg = 'Gagal memeriksa stok!'; if (!pending) tx.abort(); };
       });
 
       let record = null;
 
       const processCheckout = () => {
-        if (stockValidationFailed) return;
-
-        // Generate Invoice Number: INV-YYYYMMDD-XXXX
-        const datePart = now.slice(0, 10).replace(/-/g, '');
-        const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-        const invoiceNo = `INV-${datePart}-${randomSuffix}`;
-
-        let subtotal = 0;
-        let totalBuyPrice = 0;
-        const orderItems = [];
+        const datePart     = now.slice(0, 10).replace(/-/g, '');
+        const invoiceNo    = `INV-${datePart}-${Math.floor(1000 + Math.random() * 9000)}`;
+        let subtotal       = 0;
+        let totalBuyPrice  = 0;
+        const orderItems   = [];
 
         (orderData.items || []).forEach(item => {
-          const qty = Math.max(1, Number(item.qty) || 1);
-          const buyPrice = Number(item.buyPrice) || 0;
-          const sellPrice = Number(item.sellPrice) || 0;
-          const discount = Number(item.discount) || 0;
-          const lineTotal = item.subtotal !== undefined
-            ? Math.max(0, Number(item.subtotal) || 0)
-            : Math.max(0, (sellPrice * qty) - discount);
+          const qty      = Math.max(1, Number(item.qty) || 1);
+          const unitQty  = Math.max(1, Math.floor(Number(item.unitQty) || 1));
+          const buyPriceUnit  = Number(item.buyPrice)  || 0;  // per unit tier
+          const sellPriceUnit = Number(item.sellPrice) || 0;  // per unit tier
+          const lineTotal = Number(item.subtotal) || (sellPriceUnit * qty);
+          const lineBuy   = buyPriceUnit * qty;
 
-          subtotal += lineTotal;
-          totalBuyPrice += (buyPrice * qty);
+          subtotal      += lineTotal;
+          totalBuyPrice += lineBuy;
 
+          // ── SNAPSHOT HARGA: simpan semua field saat transaksi ──────────
           orderItems.push({
-            productId: item.productId,
-            barcode: item.barcode || '',
-            code: item.code || '',
-            name: item.name,
-            unit: item.unit || 'Pcs',
-            buyPrice: buyPrice,
-            sellPrice: sellPrice,
-            wholesaleSellPrice: Number(item.wholesaleSellPrice) || 0,
-            wholesalePackages: Number(item.wholesalePackages) || 0,
-            wholesaleUnit: item.wholesaleUnit || 'Grosir',
-            wholesaleUnitQty: Math.max(1, Math.floor(Number(item.wholesaleUnitQty) || 1)),
-            retailQty: item.retailQty === undefined ? qty : Number(item.retailQty) || 0,
-            wholesaleSubtotal: Number(item.wholesaleSubtotal) || 0,
-            retailSubtotal: item.retailSubtotal === undefined
-              ? (sellPrice * qty)
-              : Number(item.retailSubtotal) || 0,
-            qty: qty,
-            discount: discount,
-            subtotal: lineTotal
+            productId:    item.productId,
+            barcode:      item.barcode  || '',
+            code:         item.code     || '',
+            name:         item.name,
+            // tier harga yang dipilih (snapshot)
+            priceType:    item.priceType  || 'ketengan',
+            priceLabel:   item.priceLabel || 'Ketengan',
+            unit:         item.unit       || 'Pcs',
+            unitQty,                           // konversi ke ketengan
+            buyPrice:     buyPriceUnit,        // harga beli per unit tier saat transaksi
+            sellPrice:    sellPriceUnit,       // harga jual per unit tier saat transaksi
+            qty,
+            subtotal:     lineTotal,
+            discount:     Number(item.discount) || 0
           });
-
         });
 
-        stockPlans.forEach((plan, productId) => {
-          const prod = plan.product;
+        // ── DEDUCT STOCK ──────────────────────────────────────────────────
+        // Kumpulkan total unitKetengan per product
+        const deductMap = new Map();
+        orderItems.forEach(it => {
+          const pid = Number(it.productId);
+          deductMap.set(pid, (deductMap.get(pid) || 0) + (it.qty * it.unitQty));
+        });
 
-          const addTransferLog = (movement) => {
-            logStore.add({
-              productId,
-              productName: prod.name,
-              type: 'TRANSFER',
-              stockType: 'RETAIL',
-              qtyChange: movement.qty,
-              stockBefore: movement.stockBefore,
-              stockAfter: movement.stockAfter,
-              wholesaleQtyChange: -movement.wholesaleQty,
-              wholesaleStockBefore: movement.wholesaleStockBefore,
-              wholesaleStockAfter: movement.wholesaleStockAfter,
-              unit: prod.unit || 'Pcs',
-              wholesaleUnit: prod.wholesaleUnit || 'Grosir',
-              reference: `Otomatis Grosir ke Eceran - ${invoiceNo}`,
-              date: now
-            });
-          };
-
-          plan.movements.filter(movement => movement.when === 'BEFORE_SALE').forEach(addTransferLog);
-
-          prod.stock = plan.retailStock;
-          prod.wholesaleStock = plan.wholesaleStock;
+        deductMap.forEach((totalDeduct, pid) => {
+          const prod = productMap.get(pid);
+          if (!prod) return;
+          const stockBefore = Number(prod.stock) || 0;
+          const stockAfter  = stockBefore - totalDeduct;
+          prod.stock = stockAfter;
           prod.updatedAt = now;
           pStore.put(prod);
 
+          // Ambil item pertama untuk label unit
+          const firstItem = orderItems.find(it => Number(it.productId) === pid);
           logStore.add({
-            productId,
+            productId:   pid,
             productName: prod.name,
-            type: 'SALE',
-            stockType: 'RETAIL',
-            qtyChange: -plan.requestedQty,
-            stockBefore: plan.saleStockBefore,
-            stockAfter: plan.saleStockBefore - plan.requestedQty,
-            unit: prod.unit || 'Pcs',
-            reference: invoiceNo,
-            date: now
+            type:        'SALE',
+            qtyChange:   -totalDeduct,
+            stockBefore,
+            stockAfter,
+            unit:        prod.unit,
+            priceType:   firstItem?.priceType || 'ketengan',
+            reference:   invoiceNo,
+            date:        now
           });
-
-          plan.movements.filter(movement => movement.when === 'AFTER_SALE').forEach(addTransferLog);
         });
 
         const orderDiscount = Number(orderData.discount) || 0;
-        const grandTotal = Math.max(0, subtotal - orderDiscount);
-        const amountPaid = Number(orderData.amountPaid) || grandTotal;
-        const change = Math.max(0, amountPaid - grandTotal);
-        const grossProfit = grandTotal - totalBuyPrice;
+        const grandTotal    = Math.max(0, subtotal - orderDiscount);
+        const amountPaid    = Number(orderData.amountPaid) || grandTotal;
+        const change        = Math.max(0, amountPaid - grandTotal);
 
         record = {
-          invoiceNo: invoiceNo,
-          date: now,
-          items: orderItems,
-          itemCount: orderItems.length,
-          totalQty: orderItems.reduce((acc, it) => acc + it.qty, 0),
-          subtotal: subtotal,
-          discount: orderDiscount,
-          grandTotal: grandTotal,
-          totalBuyPrice: totalBuyPrice,
-          grossProfit: grossProfit,
+          invoiceNo,
+          date:         now,
+          items:        orderItems,
+          itemCount:    orderItems.length,
+          totalQty:     orderItems.reduce((s, it) => s + it.qty, 0),
+          subtotal,
+          discount:     orderDiscount,
+          grandTotal,
+          totalBuyPrice,
+          grossProfit:  grandTotal - totalBuyPrice,
           paymentMethod: orderData.paymentMethod || 'Tunai',
-          amountPaid: amountPaid,
-          change: change,
-          note: (orderData.note || '').trim(),
-          cashier: orderData.cashier || 'Kasir'
+          amountPaid,
+          change,
+          note:         (orderData.note || '').trim(),
+          cashier:      orderData.cashier || 'Kasir'
         };
 
         const addReq = txStore.add(record);
-        addReq.onsuccess = (e) => {
-          record.id = e.target.result;
-        };
+        addReq.onsuccess = (e) => { record.id = e.target.result; };
       };
 
       tx.oncomplete = () => {
-        this.queueProductSync([...stockPlans.values()].map(plan => plan.product));
+        this.queueProductSync([...productMap.values()]);
         resolve(record);
       };
-      tx.onabort = () => reject(new Error(validationError || 'Transaksi dibatalkan!'));
-      tx.onerror = () => reject(tx.error || new Error(validationError || 'Gagal menyimpan transaksi!'));
+      tx.onabort  = () => reject(new Error(failMsg || 'Transaksi dibatalkan!'));
+      tx.onerror  = () => reject(tx.error || new Error(failMsg || 'Gagal menyimpan transaksi!'));
     });
   },
 
@@ -673,7 +652,6 @@ const DB = {
   // -------------------------------------------------------------
 
   async processRestock(restockBatch) {
-    // Items use retail units unless stockType is WHOLESALE.
     const db = await this.getDB();
     const now = new Date().toISOString();
     const changedProducts = [];
@@ -683,58 +661,54 @@ const DB = {
       const pStore = tx.objectStore('products');
       const logStore = tx.objectStore('stock_logs');
 
-      const reference = restockBatch.invoiceNote 
-        ? `Barang Masuk (${restockBatch.invoiceNote})` 
-        : `Barang Masuk / Restock`;
+      const reference = restockBatch.invoiceNote
+        ? `Barang Masuk (${restockBatch.invoiceNote})`
+        : 'Barang Masuk / Restock';
 
       restockBatch.items.forEach(item => {
-        const qty = item.stockType === 'WHOLESALE'
-          ? Math.floor(Number(item.qty) || 0)
-          : Number(item.qty) || 0;
-        if (qty <= 0) return;
-        const stockType = item.stockType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
+        // unitQty = konversi ke ketengan; qty dalam satuan tier yang dipilih
+        const tierUnitQty = Math.max(1, Math.floor(Number(item.unitQty) || 1));
+        const tierQty     = Math.floor(Number(item.qty) || 0);
+        const unitsAdded  = tierQty * tierUnitQty;
+        if (unitsAdded <= 0) return;
 
         const getReq = pStore.get(Number(item.productId));
         getReq.onsuccess = () => {
           const prod = getReq.result;
-          if (prod) {
-            const stockField = stockType === 'WHOLESALE' ? 'wholesaleStock' : 'stock';
-            const stockBefore = Number(prod[stockField]) || 0;
-            const stockAfter = stockBefore + qty;
-            prod[stockField] = stockAfter;
-            if (!prod.syncId && typeof SupabaseSync !== 'undefined') prod.syncId = SupabaseSync.createId();
-            if (item.buyPrice && Number(item.buyPrice) > 0) {
-              prod.buyPrice = Number(item.buyPrice);
-            }
-            prod.updatedAt = now;
-            pStore.put(prod);
-            changedProducts.push(prod);
-
-            logStore.add({
-              productId: prod.id,
-              productName: prod.name,
-              type: 'RESTOCK',
-              stockType,
-              qtyChange: qty,
-              stockBefore: stockBefore,
-              stockAfter: stockAfter,
-              unit: stockType === 'WHOLESALE' ? (prod.wholesaleUnit || 'Grosir') : (prod.unit || 'Pcs'),
-              buyPrice: Number(item.buyPrice) || Number(prod.buyPrice) || 0,
-              totalCost: qty * (stockType === 'WHOLESALE'
-                ? (Number(prod.wholesaleUnitQty) || 1)
-                : 1) * (Number(item.buyPrice) || Number(prod.buyPrice) || 0),
-              reference: reference + (restockBatch.supplier ? ` - ${restockBatch.supplier}` : ''),
-              date: now
-            });
+          if (!prod) return;
+          const stockBefore = Number(prod.stock) || 0;
+          const stockAfter  = stockBefore + unitsAdded;
+          prod.stock = stockAfter;
+          if (!prod.syncId && typeof SupabaseSync !== 'undefined') prod.syncId = SupabaseSync.createId();
+          if (item.buyPrice && Number(item.buyPrice) > 0) {
+            // Update harga beli tier ketengan dan sinkron prices[]
+            const prices = prod.prices || this._buildDefaultPrices(prod);
+            prices[0].buyPrice = Number(item.buyPrice);
+            prod.prices    = prices;
+            prod.buyPrice  = prices[0].buyPrice;
           }
+          prod.updatedAt = now;
+          pStore.put(prod);
+          changedProducts.push(prod);
+
+          logStore.add({
+            productId:   prod.id,
+            productName: prod.name,
+            type:        'RESTOCK',
+            qtyChange:   unitsAdded,
+            stockBefore,
+            stockAfter,
+            unit:        prod.unit,
+            priceType:   item.priceType || 'ketengan',
+            buyPrice:    Number(item.buyPrice) || Number(prod.buyPrice) || 0,
+            reference:   reference + (restockBatch.supplier ? ` - ${restockBatch.supplier}` : ''),
+            date:        now
+          });
         };
       });
 
-      tx.oncomplete = () => {
-        this.queueProductSync(changedProducts);
-        resolve(true);
-      };
-      tx.onerror = () => reject(tx.error);
+      tx.oncomplete = () => { this.queueProductSync(changedProducts); resolve(true); };
+      tx.onerror   = () => reject(tx.error);
     });
   },
 

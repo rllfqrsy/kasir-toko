@@ -123,80 +123,74 @@ const State = {
 
   // Cart operations
   getSaleableStock(product) {
-    const retailStock = Math.max(0, Number(product.stock) || 0);
-    const wholesaleStock = Math.max(0, Number(product.wholesaleStock) || 0);
-    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
-    return retailStock + (wholesaleStock * unitsPerWholesale);
+    // Stok utama selalu dalam satuan ketengan
+    return Math.max(0, Number(product.stock) || 0);
   },
 
+  /**
+   * Hitung subtotal item berdasarkan tier harga yang dipilih.
+   * priceType: 'ketengan' | 'ecer' | 'grosir'
+   */
   updateItemPricing(item, product) {
-    const unitsPerWholesale = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || 1));
-    const minimumWholesalePackages = Math.max(1, Math.floor(Number(product.wholesaleMinQty) || 1));
-    const wholesalePrice = Math.max(0, Number(product.wholesaleSellPrice) || 0);
-    const eligiblePackages = Math.floor(item.qty / unitsPerWholesale);
-    const wholesalePackages = wholesalePrice > 0 && eligiblePackages >= minimumWholesalePackages
-      ? eligiblePackages
-      : 0;
-    const retailQty = item.qty - (wholesalePackages * unitsPerWholesale);
-    const retailPrice = Math.max(0, Number(product.sellPrice) || 0);
+    const prices  = product.prices || DB._buildDefaultPrices(product);
+    const tier    = prices.find(p => p.type === item.priceType) || prices[0];
 
-    item.sellPrice = retailPrice;
-    item.wholesaleSellPrice = wholesalePrice;
-    item.wholesaleMinQty = minimumWholesalePackages;
-    item.wholesaleUnit = product.wholesaleUnit || 'Grosir';
-    item.wholesaleUnitQty = unitsPerWholesale;
-    item.wholesalePackages = wholesalePackages;
-    item.retailQty = retailQty;
-    item.wholesaleSubtotal = wholesalePackages * wholesalePrice;
-    item.retailSubtotal = retailQty * retailPrice;
-    item.baseSubtotal = item.wholesaleSubtotal + item.retailSubtotal;
-    item.subtotal = Math.max(0, item.baseSubtotal - (Number(item.discount) || 0));
+    item.priceType   = tier.type;
+    item.priceLabel  = tier.label;
+    item.unit        = tier.unit;
+    item.unitQty     = Math.max(1, Math.floor(tier.unitQty || 1));
+    item.buyPrice    = tier.buyPrice;
+    item.sellPrice   = tier.sellPrice;
+    item.baseSubtotal = item.qty * tier.sellPrice;
+    item.subtotal    = Math.max(0, item.baseSubtotal - (Number(item.discount) || 0));
+    // Stok yang dikurangi = qty × unitQty (dalam satuan ketengan)
+    item.stockDeduct = item.qty * item.unitQty;
   },
 
-  addToCart(product, qty = 1) {
-    qty = Math.floor(Number(qty) || 0);
-    if (qty <= 0) return false;
+  /**
+   * addToCart: tambah produk dengan tier harga tertentu.
+   * priceType: 'ketengan' | 'ecer' | 'grosir' (default ketengan)
+   */
+  addToCart(product, qty = 1, priceType = 'ketengan') {
+    qty = Math.max(1, Math.floor(Number(qty) || 1));
 
-    const availableStock = this.getSaleableStock(product);
-    if (availableStock <= 0) {
+    const prices   = product.prices || DB._buildDefaultPrices(product);
+    const tier     = prices.find(p => p.type === priceType) || prices[0];
+    const unitQty  = Math.max(1, Math.floor(tier.unitQty || 1));
+    const stock    = this.getSaleableStock(product);
+
+    // Cek stok dalam satuan ketengan
+    const existingItem = this.cart.find(it => it.productId === product.id && it.priceType === tier.type);
+    const currentDeduct = existingItem ? existingItem.stockDeduct : 0;
+    const neededDeduct  = qty * unitQty;
+    const totalDeduct   = currentDeduct + neededDeduct;
+
+    if (stock < totalDeduct) {
       if (window.App && App.showToast) {
-        App.showToast(`Stok ${product.name} sudah habis!`, 'error');
+        const availQty = Math.floor((stock - currentDeduct) / unitQty);
+        App.showToast(`Stok ${product.name} tidak cukup. Sisa ${availQty} ${tier.unit}.`, 'warning');
       }
       return false;
     }
 
-    const existingIndex = this.cart.findIndex(item => item.productId === product.id);
-
-    if (existingIndex > -1) {
-      const item = this.cart[existingIndex];
-      const requestedQty = item.qty + qty;
-      if (requestedQty > availableStock) {
-        if (window.App && App.showToast) {
-          App.showToast(`Stok ${product.name} tersisa ${availableStock}!`, 'warning');
-        }
-        return false;
-      }
-      item.qty = requestedQty;
-      item.maxStock = availableStock;
-      this.updateItemPricing(item, product);
+    if (existingItem) {
+      existingItem.qty += qty;
+      this.updateItemPricing(existingItem, product);
     } else {
-      if (qty > availableStock) {
-        if (window.App && App.showToast) {
-          App.showToast(`Stok ${product.name} tersisa ${availableStock}!`, 'warning');
-        }
-        return false;
-      }
       const item = {
-        productId: product.id,
-        barcode: product.barcode || '',
-        code: product.code || '',
-        name: product.name,
-        unit: product.unit || 'Pcs',
-        buyPrice: product.buyPrice || 0,
-        sellPrice: product.sellPrice || 0,
-        qty: qty,
-        discount: 0,
-        maxStock: availableStock
+        productId:  product.id,
+        barcode:    product.barcode || '',
+        code:       product.code    || '',
+        name:       product.name,
+        priceType:  tier.type,
+        priceLabel: tier.label,
+        unit:       tier.unit,
+        unitQty,
+        buyPrice:   tier.buyPrice,
+        sellPrice:  tier.sellPrice,
+        qty,
+        discount:   0,
+        maxStock:   stock
       };
       this.updateItemPricing(item, product);
       this.cart.push(item);

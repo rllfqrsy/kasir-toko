@@ -411,6 +411,10 @@ const ExcelService = {
     const data = products.map((p, idx) => {
       const margin = (p.sellPrice || 0) - (p.buyPrice || 0);
       const marginPct = p.sellPrice > 0 ? ((margin / p.sellPrice) * 100).toFixed(1) : 0;
+      const prices = DB._normalizePrices(p.prices, p);
+      const ketengan = prices.find(t => t.type === 'ketengan') || prices[0];
+      const ecer = prices.find(t => t.type === 'ecer') || prices[1];
+      const grosir = prices.find(t => t.type === 'grosir') || prices[2];
       const wholesaleStock = Number(p.wholesaleStock) || 0;
       const wholesaleUnitQty = Math.max(1, Number(p.wholesaleUnitQty) || 1);
       const totalEceranSetara = (Number(p.stock) || 0) + (wholesaleStock * wholesaleUnitQty);
@@ -424,6 +428,17 @@ const ExcelService = {
         'Nama_Produk': p.name,
         'Kategori': p.category || 'Umum',
         'Satuan': p.unit || 'Pcs',
+        'Satuan_Ketengan': ketengan.unit,
+        'Harga_Beli_Ketengan': ketengan.buyPrice,
+        'Harga_Jual_Ketengan': ketengan.sellPrice,
+        'Satuan_Ecer': ecer.unit,
+        'Isi_Ecer': ecer.unitQty,
+        'Harga_Beli_Ecer': ecer.buyPrice,
+        'Harga_Jual_Ecer': ecer.sellPrice,
+        'Satuan_Grosir': grosir.unit,
+        'Isi_Grosir': grosir.unitQty,
+        'Harga_Beli_Grosir': grosir.buyPrice,
+        'Harga_Jual_Grosir': grosir.sellPrice,
         'Harga_Beli': p.buyPrice || 0,
         'Harga_Jual': p.sellPrice || 0,
         'Harga_Grosir_per_Kemasan': p.wholesaleSellPrice || 0,

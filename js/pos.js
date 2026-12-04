@@ -150,9 +150,7 @@ const POS = {
     );
 
     if (product) {
-      if (State.addToCart(product, 1)) {
-        App.showToast(`+1 ${product.name}`, 'success');
-      }
+      State.addToCart(product, 1);
       // Clear search input if filled
       const sInput = document.getElementById('posSearchInput');
       if (sInput) sInput.value = '';
@@ -175,9 +173,7 @@ const POS = {
     );
 
     if (exactMatch) {
-      if (State.addToCart(exactMatch, 1)) {
-        App.showToast(`+1 ${exactMatch.name}`, 'success');
-      }
+      State.addToCart(exactMatch, 1);
       searchInput.value = '';
       this.selectedRowIndex = -1;
       this.filterAndRenderProducts();
@@ -187,9 +183,7 @@ const POS = {
     // 2. If row was selected with arrow keys, add that row
     if (this.selectedRowIndex >= 0 && this.selectedRowIndex < this.currentFilteredProducts.length) {
       const selected = this.currentFilteredProducts[this.selectedRowIndex];
-      if (State.addToCart(selected, 1)) {
-        App.showToast(`+1 ${selected.name}`, 'success');
-      }
+      State.addToCart(selected, 1);
       searchInput.value = '';
       this.selectedRowIndex = -1;
       this.filterAndRenderProducts();
@@ -199,9 +193,7 @@ const POS = {
     // 3. If there is exactly one filtered product, add it
     if (this.currentFilteredProducts.length === 1) {
       const single = this.currentFilteredProducts[0];
-      if (State.addToCart(single, 1)) {
-        App.showToast(`+1 ${single.name}`, 'success');
-      }
+      State.addToCart(single, 1);
       searchInput.value = '';
       this.selectedRowIndex = -1;
       this.filterAndRenderProducts();
@@ -384,18 +376,14 @@ const POS = {
     this.highlightSelectedRow();
     const product = this.currentFilteredProducts[idx] || State.products[idx];
     if (product) {
-      if (State.addToCart(product, 1)) {
-        App.showToast(`+1 ${product.name}`, 'success');
-      }
+      State.addToCart(product, 1);
     }
   },
 
   addProductToCart(productId) {
     const product = State.products.find(p => p.id === productId);
     if (product) {
-      if (State.addToCart(product, 1)) {
-        App.showToast(`+1 ${product.name}`, 'success');
-      }
+      State.addToCart(product, 1);
     }
   },
 
@@ -576,57 +564,14 @@ const POS = {
   // PAYMENT / CHECKOUT MODAL
   // -------------------------------------------------------------
 
+  // Tombol Bayar langsung proses — default Tunai, uang pas = grandTotal
   openPaymentModal() {
     this.closeMobileCart();
     if (State.cart.length === 0) {
       App.showToast('Keranjang masih kosong!', 'warning');
       return;
     }
-
-    const totals = State.getCartTotals();
-    const modal = document.getElementById('paymentModal');
-    const grandTotalDisplay = document.getElementById('paymentGrandTotalDisplay');
-    const paidInput = document.getElementById('paymentAmountPaid');
-    const quickCashContainer = document.getElementById('paymentQuickCashBtns');
-
-    if (!modal) return;
-
-    grandTotalDisplay.textContent = App.formatRupiah(totals.grandTotal);
-    paidInput.value = '';
-    this.updatePaymentChange();
-
-    // Render smart quick cash buttons
-    const billPresets = [
-      { label: 'Uang Pas', amount: totals.grandTotal },
-      { label: '10.000', amount: 10000 },
-      { label: '20.000', amount: 20000 },
-      { label: '50.000', amount: 50000 },
-      { label: '100.000', amount: 100000 },
-      { label: '200.000', amount: 200000 },
-      { label: '500.000', amount: 500000 }
-    ];
-
-    if (quickCashContainer) {
-      quickCashContainer.innerHTML = billPresets.map(preset => {
-        return `
-          <button type="button" class="btn-quick-cash" onclick="POS.setQuickCash(${preset.amount})">
-            ${preset.label}
-          </button>
-        `;
-      }).join('');
-    }
-
-    // Default payment method is Tunai
-    document.querySelectorAll('.payment-method-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.method === 'Tunai');
-    });
-
-    modal.classList.add('modal-open');
-
-    // Auto-focus amount paid input
-    setTimeout(() => {
-      paidInput.focus();
-    }, 100);
+    this.processPayment();
   },
 
   setPaymentMethod(method) {
@@ -697,61 +642,32 @@ const POS = {
 
   async processPayment() {
     const totals = State.getCartTotals();
-    const paidInput = document.getElementById('paymentAmountPaid');
-    const noteInput = document.getElementById('paymentNote');
-    const activeMethodBtn = document.querySelector('.payment-method-btn.active');
-    const paymentMethod = activeMethodBtn ? activeMethodBtn.dataset.method : 'Tunai';
 
-    let amountPaid = Number(paidInput ? paidInput.value : 0);
-
-    if (paymentMethod !== 'Tunai') {
-      amountPaid = totals.grandTotal;
-    }
-
-    if (amountPaid < totals.grandTotal) {
-      State.playSound('error');
-      App.showToast('Uang yang dibayarkan kurang!', 'error');
-      paidInput?.focus();
-      return;
-    }
+    // Selalu Tunai, uang pas = grandTotal (tidak ada popup pembayaran)
+    const paymentMethod = 'Tunai';
+    const amountPaid    = totals.grandTotal;
 
     try {
       const orderData = {
         items: [...State.cart],
         discount: totals.discount,
-        paymentMethod: paymentMethod,
-        amountPaid: amountPaid,
-        note: noteInput ? noteInput.value : '',
+        paymentMethod,
+        amountPaid,
+        note: '',
         cashier: State.storeSettings.cashierName || 'Kasir'
       };
 
-      // Atomic IDB transaction
       const transaction = await DB.createTransaction(orderData);
       this.lastTransaction = transaction;
 
-      // Play success audio
       State.playSound('success');
-
-      // Refresh product list so that updated stocks reflect instantly!
       await State.refreshProducts();
-
-      // Clear cart
       State.clearCart();
 
-      // Close Payment Modal
-      this.closePaymentModal();
+      // Kembalikan fokus ke input pencarian untuk pelanggan berikutnya
+      const searchInput = document.getElementById('posSearchInput');
+      if (searchInput) { searchInput.value = ''; searchInput.focus(); }
 
-      // Open Receipt Modal
-      this.openReceiptModal(transaction);
-
-      App.showToast(`Transaksi berhasil disimpan! No: ${transaction.invoiceNo}`, 'success');
-
-      // Direct thermal auto-print through the configured printer service.
-      if (typeof PrinterService !== 'undefined' && PrinterService.config.autoPrint) {
-        PrinterService.printReceiptDirect(transaction, false).catch(pErr => {
-          console.warn('Auto print error:', pErr);
-        });
-      }
     } catch (err) {
       console.error(err);
       State.playSound('error');

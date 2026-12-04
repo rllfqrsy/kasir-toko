@@ -103,7 +103,15 @@ Lalu buka browser Anda di: **`http://localhost:8085/`**
 
 ### Menyiapkan login dan sinkronisasi Supabase
 
-1. Jalankan SQL di [`supabase-schema.sql`](./supabase-schema.sql) melalui Supabase **SQL Editor**. Ini menambahkan tabel akun dan kebijakan RLS tanpa menghapus tabel/baris `stock_products` yang sudah ada.
+1. Install [Supabase CLI](https://supabase.com/docs/guides/cli) dan jalankan perintah berikut dari folder project. `PROJECT_REF` bisa disalin dari URL dashboard Supabase. Perintah `db push` mengirim migrasi database yang ada di `supabase/migrations/`; migrasi ini menambahkan tabel akun dan kebijakan RLS tanpa menghapus tabel/baris `stock_products` yang sudah ada.
+
+   ```powershell
+   supabase login
+   supabase link --project-ref PROJECT_REF
+   supabase db push
+   ```
+
+   Jika project sudah pernah menerima SQL lewat Dashboard → **SQL Editor**, perintah ini tetap aman dijalankan: migrasinya memakai operasi `if not exists` dan memperbarui kebijakan yang dikelola aplikasi. Alternatif manual tersedia di [`supabase-schema.sql`](./supabase-schema.sql).
 2. Deploy empat Edge Functions dari folder `supabase/functions/` menggunakan Supabase CLI. `supabase/config.toml` mengatur verifikasi token gateway; setiap function tetap memvalidasi sesi/role di server:
 
    ```powershell
