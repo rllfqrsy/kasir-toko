@@ -158,6 +158,10 @@ const DB = {
     const types = ['ketengan', 'ecer', 'grosir'];
     const defaults = this._buildDefaultPrices(fallbackProduct || {});
     const map = new Map((prices || []).map(t => [t.type, t]));
+    const finiteNumber = (value, fallback) => {
+      const number = Number(value);
+      return Number.isFinite(number) ? number : fallback;
+    };
 
     return types.map((type, i) => {
       const def = defaults[i];
@@ -167,10 +171,25 @@ const DB = {
         label:     existing.label     || def.label,
         unit:      (existing.unit     || def.unit  || '').trim() || def.unit,
         unitQty:   Math.max(1, Math.floor(Number(existing.unitQty)   || def.unitQty   || 1)),
-        buyPrice:  Math.max(0,           Number(existing.buyPrice)  ?? def.buyPrice  ?? 0),
-        sellPrice: Math.max(0,           Number(existing.sellPrice) ?? def.sellPrice ?? 0)
+        buyPrice:  Math.max(0, finiteNumber(existing.buyPrice, def.buyPrice)),
+        sellPrice: Math.max(0, finiteNumber(existing.sellPrice, def.sellPrice))
       };
     });
+  },
+
+  /** Sinkronkan field produk lama dengan tier harga multi-satuan. */
+  _syncLegacyPrices(prices, product) {
+    const normalized = this._normalizePrices(prices, product);
+    if (!normalized[0] || !normalized[2]) return normalized;
+
+    normalized[0].unit = String(product.unit || normalized[0].unit || 'Pcs').trim() || 'Pcs';
+    normalized[0].buyPrice = Math.max(0, Number(product.buyPrice) || 0);
+    normalized[0].sellPrice = Math.max(0, Number(product.sellPrice) || 0);
+    normalized[2].unit = String(product.wholesaleUnit || normalized[2].unit || 'Grosir').trim() || 'Grosir';
+    normalized[2].unitQty = Math.max(1, Math.floor(Number(product.wholesaleUnitQty) || normalized[2].unitQty || 1));
+    normalized[2].sellPrice = Math.max(0, Number(product.wholesaleSellPrice) || 0);
+
+    return this._normalizePrices(normalized, product);
   },
 
   /** Ambil satu tier harga berdasarkan type string */
@@ -295,7 +314,7 @@ const DB = {
     const minStock = Math.max(0, product.minStock === undefined ? 5 : Number(product.minStock) || 0);
 
     // Bangun atau normalisasi prices[]
-    const prices = this._normalizePrices(product.prices, product);
+    const prices = this._syncLegacyPrices(product.prices, product);
 
     const record = {
       barcode: validated.barcode,
@@ -367,7 +386,10 @@ const DB = {
 
     // Normalisasi prices[]
     const rawPrices = updates.prices || existing.prices;
-    const prices = this._normalizePrices(rawPrices, { ...existing, ...updates });
+    const mergedFallback = { ...existing, ...updates };
+    // Sinkronkan field lama dan tier agar edit produk tidak menyimpan
+    // nilai lama pada prices[] atau mengabaikan perubahan dari form.
+    const prices = this._syncLegacyPrices(rawPrices, mergedFallback);
 
     const record = {
       ...merged,
@@ -906,10 +928,12 @@ const DB = {
       const logStore = tx.objectStore('stock_logs');
 
       toUpdate.forEach(item => {
+        item.prices = this._syncLegacyPrices(item.prices, item);
         pStore.put(item);
       });
 
       toInsert.forEach(item => {
+        item.prices = this._syncLegacyPrices(item.prices, item);
         const addReq = pStore.add(item);
         addReq.onsuccess = (e) => {
           const newId = e.target.result;
