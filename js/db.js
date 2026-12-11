@@ -244,15 +244,23 @@ const DB = {
   // PRODUCTS METHODS
   // -------------------------------------------------------------
 
+  _normalizeProductName(name) {
+    return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  },
+
   async validateProductIdentity(product, excludeId = null) {
     const barcode = (product.barcode || '').trim();
     const code = (product.code || '').trim();
-
-    if (!barcode && !code) {
-      throw new Error('Produk wajib memiliki Barcode ATAU Kode Barang Internal!');
-    }
+    const name = this._normalizeProductName(product.name);
+    if (!name) throw new Error('Nama produk tidak boleh kosong!');
 
     const all = await this.getAllProducts();
+    const duplicateName = all.find(p =>
+      p.id !== excludeId && this._normalizeProductName(p.name) === name
+    );
+    if (duplicateName) {
+      throw new Error(`Nama produk "${product.name.trim()}" sudah digunakan!`);
+    }
 
     if (barcode) {
       const duplicateBarcode = all.find(p => 
@@ -677,6 +685,16 @@ const DB = {
     const db = await this.getDB();
     const now = new Date().toISOString();
     const changedProducts = [];
+    const itemsByProduct = new Map();
+
+    restockBatch.items.forEach(item => {
+      const stockType = item.stockType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
+      const qty = Math.floor(Number(item.qty) || 0);
+      if (qty <= 0) return;
+      const productId = Number(item.productId);
+      if (!itemsByProduct.has(productId)) itemsByProduct.set(productId, []);
+      itemsByProduct.get(productId).push({ ...item, stockType, qty });
+    });
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction(['products', 'stock_logs'], 'readwrite');
@@ -687,45 +705,52 @@ const DB = {
         ? `Barang Masuk (${restockBatch.invoiceNote})`
         : 'Barang Masuk / Restock';
 
-      restockBatch.items.forEach(item => {
-        // unitQty = konversi ke ketengan; qty dalam satuan tier yang dipilih
-        const tierUnitQty = Math.max(1, Math.floor(Number(item.unitQty) || 1));
-        const tierQty     = Math.floor(Number(item.qty) || 0);
-        const unitsAdded  = tierQty * tierUnitQty;
-        if (unitsAdded <= 0) return;
-
-        const getReq = pStore.get(Number(item.productId));
+      itemsByProduct.forEach((items, productId) => {
+        const getReq = pStore.get(productId);
         getReq.onsuccess = () => {
           const prod = getReq.result;
           if (!prod) return;
-          const stockBefore = Number(prod.stock) || 0;
-          const stockAfter  = stockBefore + unitsAdded;
-          prod.stock = stockAfter;
+
+          items.forEach(item => {
+            const isWholesale = item.stockType === 'WHOLESALE';
+            const stockBefore = isWholesale
+              ? Number(prod.wholesaleStock) || 0
+              : Number(prod.stock) || 0;
+            const tierUnitQty = isWholesale
+              ? 1
+              : Math.max(1, Math.floor(Number(item.unitQty) || 1));
+            const quantityAdded = item.qty * tierUnitQty;
+            const stockAfter = stockBefore + quantityAdded;
+            if (isWholesale) prod.wholesaleStock = stockAfter;
+            else prod.stock = stockAfter;
+
+            if (item.buyPrice && Number(item.buyPrice) > 0) {
+              const prices = prod.prices || this._buildDefaultPrices(prod);
+              prices[0].buyPrice = Number(item.buyPrice);
+              prod.prices = prices;
+              prod.buyPrice = prices[0].buyPrice;
+            }
+
+            logStore.add({
+              productId:   prod.id,
+              productName: prod.name,
+              type:        'RESTOCK',
+              stockType:   item.stockType,
+              qtyChange:   quantityAdded,
+              stockBefore,
+              stockAfter,
+              unit:        isWholesale ? (prod.wholesaleUnit || 'Grosir') : (prod.unit || 'Pcs'),
+              priceType:   item.priceType || 'ketengan',
+              buyPrice:    Number(item.buyPrice) || Number(prod.buyPrice) || 0,
+              reference:   reference + (restockBatch.supplier ? ` - ${restockBatch.supplier}` : ''),
+              date:        now
+            });
+          });
+
           if (!prod.syncId && typeof SupabaseSync !== 'undefined') prod.syncId = SupabaseSync.createId();
-          if (item.buyPrice && Number(item.buyPrice) > 0) {
-            // Update harga beli tier ketengan dan sinkron prices[]
-            const prices = prod.prices || this._buildDefaultPrices(prod);
-            prices[0].buyPrice = Number(item.buyPrice);
-            prod.prices    = prices;
-            prod.buyPrice  = prices[0].buyPrice;
-          }
           prod.updatedAt = now;
           pStore.put(prod);
           changedProducts.push(prod);
-
-          logStore.add({
-            productId:   prod.id,
-            productName: prod.name,
-            type:        'RESTOCK',
-            qtyChange:   unitsAdded,
-            stockBefore,
-            stockAfter,
-            unit:        prod.unit,
-            priceType:   item.priceType || 'ketengan',
-            buyPrice:    Number(item.buyPrice) || Number(prod.buyPrice) || 0,
-            reference:   reference + (restockBatch.supplier ? ` - ${restockBatch.supplier}` : ''),
-            date:        now
-          });
         };
       });
 
@@ -757,8 +782,8 @@ const DB = {
   },
 
   // -------------------------------------------------------------
-  // BATCH IMPORT EXCEL (RULES: NEW ADDED, EXISTING RECOGNIZED BY
-  // BARCODE/CODE, MASTER UPDATE NEVER OVERWRITES RUNNING STOCK!)
+  // BATCH IMPORT EXCEL (RULES: NAMES ARE UNIQUE, IDENTIFIERS ARE OPTIONAL,
+  // MASTER UPDATE NEVER OVERWRITES RUNNING STOCK!)
   // -------------------------------------------------------------
 
   async batchImportProducts(rows) {
@@ -787,6 +812,7 @@ const DB = {
     // Track duplicates inside the excel file itself
     const seenBarcodesInFile = new Set();
     const seenCodesInFile = new Set();
+    const seenNamesInFile = new Set();
 
     rows.forEach((row, index) => {
       const rowNum = index + 2; // considering header as row 1
@@ -794,16 +820,27 @@ const DB = {
       const code = (row.code || '').toString().trim();
       const name = (row.name || '').toString().trim();
 
-      // Rule: Must have Barcode OR Code
-      if (!barcode && !code) {
+      const normalizedName = this._normalizeProductName(name);
+      if (!normalizedName) {
         report.skipped++;
         report.errors.push({
           row: rowNum,
           name: name || '(Tanpa Nama)',
-          reason: 'Ditolak: Wajib memiliki Barcode atau Kode Internal.'
+          reason: 'Ditolak: Nama produk wajib diisi.'
         });
         return;
       }
+
+      if (seenNamesInFile.has(normalizedName)) {
+        report.skipped++;
+        report.errors.push({
+          row: rowNum,
+          name,
+          reason: `Ditolak: Nama produk "${name}" ganda di dalam file Excel.`
+        });
+        return;
+      }
+      seenNamesInFile.add(normalizedName);
 
       // Check intra-file duplicates
       if (barcode) {
@@ -836,6 +873,7 @@ const DB = {
 
       // Check if matches existing product
       let existing = null;
+      const nameMatch = existingProducts.find(p => this._normalizeProductName(p.name) === normalizedName) || null;
       const barcodeMatch = barcode && barcodeMap.has(barcode.toLowerCase())
         ? barcodeMap.get(barcode.toLowerCase())
         : null;
@@ -843,17 +881,19 @@ const DB = {
         ? codeMap.get(code.toLowerCase())
         : null;
 
-      if (barcodeMatch && codeMatch && barcodeMatch.id !== codeMatch.id) {
+      const identifierMatch = barcodeMatch || codeMatch;
+      if ((barcodeMatch && codeMatch && barcodeMatch.id !== codeMatch.id) ||
+          (nameMatch && identifierMatch && nameMatch.id !== identifierMatch.id)) {
         report.skipped++;
         report.errors.push({
           row: rowNum,
           name,
-          reason: 'Ditolak: Barcode dan Kode Internal cocok dengan dua produk berbeda.'
+          reason: 'Ditolak: Nama, Barcode, atau Kode Internal cocok dengan produk yang berbeda.'
         });
         return;
       }
 
-      existing = barcodeMatch || codeMatch;
+      existing = nameMatch || identifierMatch;
 
       const buyPrice = Math.max(0, Number(row.buyPrice) || 0);
       const sellPrice = Math.max(0, Number(row.sellPrice) || 0);
@@ -901,7 +941,7 @@ const DB = {
           syncId: typeof SupabaseSync !== 'undefined' ? SupabaseSync.createId() : undefined,
           barcode: barcode,
           code: code,
-          name: name || `Produk Baru ${barcode || code}`,
+          name,
           category: category,
           unit: unit,
           buyPrice: buyPrice,

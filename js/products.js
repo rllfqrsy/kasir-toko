@@ -293,7 +293,7 @@ const Products = {
     modal.classList.add('modal-open');
     setTimeout(() => {
       document.querySelector('#productFormModal .modal-body')?.scrollTo({ top: 0 });
-      document.getElementById('prodModalBarcode')?.focus();
+      document.getElementById('prodModalName')?.focus();
     }, 100);
   },
 
@@ -368,14 +368,6 @@ const Products = {
     const wholesaleUnit = document.getElementById('prodModalWholesaleUnit').value.trim() || 'Grosir';
     const wholesaleUnitQty = Math.max(1, Math.floor(Number(document.getElementById('prodModalWholesaleUnitQty').value) || 1));
     const retailTargetStock = Math.max(minStock + 1, Number(document.getElementById('prodModalRetailTargetStock').value) || minStock + 1);
-
-    // RULE ENFORCEMENT: At least Barcode OR Code is required!
-    if (!barcode && !code) {
-      State.playSound('error');
-      App.showToast('Gagal: Produk WAJIB memiliki Barcode ATAU Kode Barang Internal!', 'error');
-      document.getElementById('prodModalBarcode')?.focus();
-      return;
-    }
 
     if (!name) {
       State.playSound('error');

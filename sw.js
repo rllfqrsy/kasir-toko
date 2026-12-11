@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kelontong-pos-v24';
+const CACHE_NAME = 'kelontong-pos-v26';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

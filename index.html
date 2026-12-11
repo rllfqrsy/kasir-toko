@@ -426,13 +426,28 @@
             <h2>Barang Masuk & Restock Stok</h2>
             <p>Tambah stok barang dari supplier atau kulakan grosir secara otomatis.</p>
           </div>
-          <button type="button" class="btn btn-secondary" onclick="ExcelService.exportRestockExcel()">
-            📑 Export Excel Restock
-          </button>
+          <div class="flex gap-2">
+            <input type="file" id="restockImportFileInput" accept=".xlsx, .xls" style="display: none;">
+            <button type="button" class="btn btn-secondary" onclick="ExcelService.downloadRestockTemplate()">
+              📄 Template Import
+            </button>
+            <button type="button" class="btn btn-secondary"
+              onclick="document.getElementById('restockImportFileInput').click()">
+              📥 Import Excel
+            </button>
+            <button type="button" class="btn btn-secondary" onclick="ExcelService.exportRestockExcel()">
+              📑 Export Excel Restock
+            </button>
+          </div>
         </div>
 
         <div class="card">
+          <p id="restockImportReport" class="text-xs mb-3" style="display: none;"></p>
           <h3 class="mb-3 font-semibold">Formulir Penerimaan Barang Masuk</h3>
+          <p class="text-xs text-muted mb-3">
+            Impor template atau rekap nota harian. Produk dicocokkan lewat barcode, kode internal, atau nama; satuan
+            nota harus sesuai satuan produk. Stok bertambah setelah Anda menekan <strong>Simpan & Tambah Stok</strong>.
+          </p>
 
           <div class="form-grid-2 mb-3">
             <div>
@@ -637,8 +652,8 @@
         <div class="card">
           <h3 class="font-semibold mb-2">Upload File Excel Produk (.xlsx / .xls)</h3>
           <p class="text-xs text-muted mb-3">
-            Aturan Import: Produk baru otomatis ditambahkan dengan stok awal. Produk lama dikenali lewat Barcode atau
-            Kode Internal, dan <strong>stok berjalannya tidak akan ditimpa</strong>!
+            Nama produk wajib diisi dan tidak boleh duplikat. Barcode dan Kode Internal opsional; produk lama
+            dicocokkan berdasarkan nama (atau kode jika tersedia), dan <strong>stok berjalannya tidak akan ditimpa</strong>!
           </p>
 
           <div class="drop-zone" id="excelDropZone" onclick="document.getElementById('excelFileInput').click()">
@@ -1151,18 +1166,17 @@
 
           <div class="alert-info mb-3 text-xs"
             style="background: var(--info-light); padding: 8px 12px; border-radius: 6px; color: #1e40af;">
-            ℹ️ <strong>Aturan Identitas:</strong> Wajib mengisi minimal <strong>Barcode</strong> (untuk produk pabrikan)
-            ATAU <strong>Kode Barang Internal</strong> (untuk produk curah/tanpa barcode).
+            ℹ️ <strong>Nama produk wajib diisi dan tidak boleh duplikat.</strong> Barcode dan Kode Internal opsional.
           </div>
 
           <div class="form-grid-2">
             <div class="form-group">
               <label class="form-label">Barcode (Scan atau Ketik):</label>
               <input type="text" id="prodModalBarcode" class="form-control" placeholder="Contoh: 8992775211117">
-              <span class="text-xs text-muted">Identitas utama jika ada barcode kemasan</span>
+              <span class="text-xs text-muted">Opsional, isi jika barang memiliki barcode</span>
             </div>
             <div class="form-group">
-              <label class="form-label">Kode Internal (Opsional / Curah):</label>
+              <label class="form-label">Kode Internal (Opsional):</label>
               <input type="text" id="prodModalCode" class="form-control" placeholder="Contoh: TLR-01, BRS-01">
               <span class="text-xs text-muted">Untuk barang tanpa barcode</span>
             </div>
@@ -1677,7 +1691,7 @@
   <!-- 3. ZXing Barcode Library (multi-browser camera scanner) -->
   <script src="vendor/zxing.min.js"></script>
   <!-- 4. Core POS Modules -->
-  <script src="js/db.js?v=20261206.1"></script>
+  <script src="js/db.js?v=20261206.2"></script>
   <script src="js/supabase-config.js"></script>
   <script src="js/supabase-sync.js"></script>
   <script src="js/state.js"></script>

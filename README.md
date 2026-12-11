@@ -16,10 +16,10 @@ Aplikasi Kasir (Point of Sale) modern, minimalis, ringan, dan cepat yang diranca
    - Cetak struk printer thermal (ukuran 58mm & 80mm standar struk kasir).
 
 2. **Manajemen Produk & Aturan Identitas:**
-   - **Barcode** menjadi identitas utama jika produk memilikinya (kemasan pabrikan seperti Indomie, Aqua, sabun).
+   - Barcode dapat digunakan untuk pemindaian produk kemasan pabrikan (seperti Indomie, Aqua, dan sabun).
    - **Kode Barang Internal** (opsional) untuk produk tanpa barcode (misal: telur curah `TLR-01`, beras literan `BRS-01`, kantong kresek `PLSTK-01`).
-   - Validasi ketat: Barcode dan kode internal harus unik jika diisi.
-   - **Produk tanpa barcode dan tanpa kode internal otomatis ditolak**.
+   - Barcode dan kode internal bersifat opsional; jika diisi, keduanya harus unik.
+   - Nama produk wajib diisi dan harus unik (tidak membedakan kapitalisasi atau spasi berlebih).
    - Pisahkan stok eceran dan grosir, atur jumlah isi per kemasan grosir, batas minimum eceran, serta target isi ulang otomatis.
    - Saat stok eceran mencapai batas minimum, stok grosir dipindahkan otomatis ke eceran sesuai jumlah isi kemasan; stok grosir berkurang dan mutasinya tercatat.
    - Atur harga jual eceran dan harga grosir per kemasan, termasuk jumlah minimum kemasan.
@@ -30,7 +30,7 @@ Aplikasi Kasir (Point of Sale) modern, minimalis, ringan, dan cepat yang diranca
    - Mendukung import **300 hingga 1.000+ produk sekaligus** dari format `.xlsx` dan `.xls`.
    - **Aturan Import Master:**
      - Produk baru otomatis ditambahkan dengan stok awal.
-     - Produk lama dikenali berdasarkan barcode atau kode internal.
+     - Produk lama dikenali berdasarkan nama; barcode dan kode internal dapat membantu pencocokan jika tersedia.
      - **Pembaruan master TIDAK MENIMPA stok berjalan** (stok kasir yang sedang aktif tetap aman).
    - Fitur **Preview Interaktif** dengan badge status per baris (*Produk Baru*, *Update Master*, atau *Ditolak*).
    - Laporan rekap hasil import lengkap dengan catatan baris yang ditolak.
@@ -49,7 +49,8 @@ Aplikasi Kasir (Point of Sale) modern, minimalis, ringan, dan cepat yang diranca
 5. **Stok Otomatis & Barang Masuk (Restock):**
    - Stok otomatis berkurang setiap transaksi kasir tersimpan.
    - Formulir **Barang Masuk (Restock)** untuk menambah stok eceran atau stok kemasan grosir saat kulakan, lengkap dengan pencatatan harga beli per unit eceran dan supplier.
-   - Export Excel dari menu Restock mencakup riwayat barang masuk dan daftar kulakan yang sedang disiapkan.
+   - Import Excel dari menu Restock membaca template atau rekap nota belanja dengan header nota berulang, mencocokkan produk melalui barcode/kode/nama, dan menggabungkan item berulang. Satuan nota dicocokkan dengan satuan produk, kategori operasional dilewati, dan stok hanya bertambah setelah daftar diperiksa dan disimpan.
+   - Export Excel dari menu Restock mencakup riwayat barang masuk dan daftar kulakan yang sedang disiapkan, termasuk barcode dan kode internal agar daftar dapat diimpor kembali.
    - Riwayat mutasi stok lengkap (*Penjualan*, *Barang Masuk*, *Transfer Grosir ke Eceran*, *Penyesuaian*, *Stok Awal*).
 
 6. **Laporan Keuangan & Analisis Laba:**

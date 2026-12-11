@@ -13,11 +13,19 @@ const ExcelService = {
   bindEvents() {
     const fileInput = document.getElementById('excelFileInput');
     const dropZone = document.getElementById('excelDropZone');
+    const restockFileInput = document.getElementById('restockImportFileInput');
 
     if (fileInput) {
       fileInput.addEventListener('change', (e) => {
         const file = e.target.files[0];
         if (file) this.handleFile(file);
+      });
+    }
+
+    if (restockFileInput) {
+      restockFileInput.addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (file) this.importRestockExcel(file);
       });
     }
 
@@ -86,6 +94,7 @@ const ExcelService = {
 
     const seenBarcodesInFile = new Set();
     const seenCodesInFile = new Set();
+    const seenNamesInFile = new Set();
 
     let newCount = 0;
     let updateCount = 0;
@@ -151,13 +160,21 @@ const ExcelService = {
         existingProduct: null
       };
 
-      // RULE VALIDATION: Must have Barcode OR Code
-      if (!barcode && !code) {
+      const normalizedName = DB._normalizeProductName(name);
+      if (!normalizedName) {
         item.status = 'INVALID';
-        item.reason = 'Ditolak: Tidak ada Barcode & Kode Internal';
+        item.reason = 'Ditolak: Nama produk wajib diisi.';
         invalidCount++;
         return item;
       }
+
+      if (seenNamesInFile.has(normalizedName)) {
+        item.status = 'INVALID';
+        item.reason = `Ditolak: Nama produk "${name}" ganda di dalam file.`;
+        invalidCount++;
+        return item;
+      }
+      seenNamesInFile.add(normalizedName);
 
       // Check duplicate barcode inside file
       if (barcode) {
@@ -185,6 +202,7 @@ const ExcelService = {
 
       // Check existing in DB
       let matched = null;
+      const nameMatch = existing.find(p => DB._normalizeProductName(p.name) === normalizedName) || null;
       const barcodeMatch = barcode && barcodeMap.has(barcode.toLowerCase())
         ? barcodeMap.get(barcode.toLowerCase())
         : null;
@@ -192,14 +210,16 @@ const ExcelService = {
         ? codeMap.get(code.toLowerCase())
         : null;
 
-      if (barcodeMatch && codeMatch && barcodeMatch.id !== codeMatch.id) {
+      const identifierMatch = barcodeMatch || codeMatch;
+      if ((barcodeMatch && codeMatch && barcodeMatch.id !== codeMatch.id) ||
+          (nameMatch && identifierMatch && nameMatch.id !== identifierMatch.id)) {
         item.status = 'INVALID';
-        item.reason = 'Ditolak: Barcode dan Kode Internal cocok dengan dua produk berbeda';
+        item.reason = 'Ditolak: Nama, Barcode, atau Kode Internal cocok dengan produk yang berbeda.';
         invalidCount++;
         return item;
       }
 
-      matched = barcodeMatch || codeMatch;
+      matched = nameMatch || identifierMatch;
 
       if (matched) {
         item.status = 'UPDATE';
@@ -268,7 +288,9 @@ const ExcelService = {
 
       const idCode = item.barcode 
         ? `<span class="badge-barcode">𝄃𝄃 ${App.escapeHtml(item.barcode)}</span>` 
-        : `<span class="badge-code">🏷️ ${App.escapeHtml(item.code)}</span>`;
+        : item.code
+          ? `<span class="badge-code">🏷️ ${App.escapeHtml(item.code)}</span>`
+          : '<span class="text-muted text-xs">Tanpa kode</span>';
 
       return `
         <tr class="row-${item.status.toLowerCase()}">
@@ -392,9 +414,282 @@ const ExcelService = {
     if (modal) modal.classList.remove('modal-open');
   },
 
+  async importRestockExcel(file) {
+    const fileInput = document.getElementById('restockImportFileInput');
+
+    try {
+      if (!window.XLSX) throw new Error('SheetJS belum siap.');
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const sheetName = ['Daftar_Disiapkan', 'Template_Import', 'Rincian Belanja Harian']
+        .find(name => workbook.Sheets[name]) || workbook.SheetNames[0];
+      if (!sheetName) throw new Error('File Excel tidak memiliki sheet.');
+
+      const worksheet = workbook.Sheets[sheetName];
+      const matrix = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+      const report = this.parseRestockInvoiceRows(matrix) ||
+        this.parseRestockImportRows(XLSX.utils.sheet_to_json(worksheet, { defval: '' }));
+      if (!report) throw new Error('Sheet Excel tidak memiliki data yang dapat dibaca.');
+      if (report.items.length === 0) {
+        this.renderRestockImportReport(report);
+        App.showToast('Tidak ada baris restock valid yang dapat diimpor.', 'warning');
+        return;
+      }
+
+      if (Inventory.restockItems.length > 0 &&
+          !window.confirm('Impor akan menggantikan daftar restock yang sedang disiapkan. Lanjutkan?')) {
+        return;
+      }
+
+      Inventory.restockItems = report.items;
+      Inventory.renderRestockTable();
+
+      const supplierInput = document.getElementById('restockSupplier');
+      const noteInput = document.getElementById('restockNote');
+      if (supplierInput && report.supplier) supplierInput.value = report.supplier;
+      if (noteInput && report.invoiceNote) noteInput.value = report.invoiceNote;
+
+      this.renderRestockImportReport(report);
+      State.playSound('success');
+      App.showToast(`Berhasil import ${report.items.length} produk untuk restock. Periksa daftar sebelum menyimpan.`, 'success');
+    } catch (err) {
+      console.error(err);
+      App.showToast(`Gagal import restock: ${err.message}`, 'error');
+    } finally {
+      if (fileInput) fileInput.value = '';
+    }
+  },
+
+  parseRestockInvoiceRows(rows) {
+    const normalizeKey = value => String(value || '').toLowerCase().replace(/[\s_-]/g, '');
+    const importedRows = [];
+    let columns = null;
+    let supplier = '';
+    let invoiceNote = '';
+
+    rows.forEach((row, rowIndex) => {
+      const cells = row.map(cell => String(cell || '').trim());
+      const header = {};
+      cells.forEach((cell, index) => {
+        const key = normalizeKey(cell);
+        if (key) header[key] = index;
+      });
+
+      if (['namabarang', 'qty', 'satuan', 'hargasatuan'].every(key => header[key] !== undefined)) {
+        columns = header;
+        return;
+      }
+
+      const rowText = cells.filter(Boolean).join(' ');
+      const supplierMatch = rowText.match(/Supplier\s*\/?\s*Toko\s*:\s*(.+)/i);
+      if (supplierMatch) supplier = supplierMatch[1].trim();
+      const noteMatch = rowText.match(/NOTA BELANJA HARI KE-\s*\d+\s*\(([^)]+)\)/i);
+      if (noteMatch) invoiceNote = `Nota ${noteMatch[1].trim()}`;
+
+      if (!columns) return;
+      const name = cells[columns.namabarang] || '';
+      const category = cells[columns.kategori] || '';
+      const qty = cells[columns.qty] || '';
+      const unit = cells[columns.satuan] || '';
+      const price = cells[columns.hargasatuan] || '';
+      if (!name || !qty || !unit) return;
+
+      importedRows.push({
+        Nama_Produk: name,
+        Kategori: category,
+        Jumlah_Masuk: qty,
+        Satuan: unit,
+        Harga_Satuan: price,
+        Supplier: supplier,
+        No_Faktur_Catatan: invoiceNote,
+        Baris_Sumber: rowIndex + 1
+      });
+    });
+
+    if (!columns) return null;
+    return this.parseRestockImportRows(importedRows);
+  },
+
+  parseRestockImportRows(rows) {
+    const products = State.products;
+    const normalizeName = value => DB._normalizeProductName
+      ? DB._normalizeProductName(value)
+      : String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const normalizeKey = value => String(value || '').toLowerCase().replace(/[\s_-]/g, '');
+    const normalizeUnit = value => normalizeKey(value).replace(/\./g, '');
+    const productByBarcode = new Map();
+    const productByCode = new Map();
+    products.forEach(product => {
+      if (product.barcode) productByBarcode.set(String(product.barcode).trim().toLowerCase(), product);
+      if (product.code) productByCode.set(String(product.code).trim().toLowerCase(), product);
+    });
+
+    const result = { items: [], errors: [], supplier: '', invoiceNote: '' };
+    const suppliers = new Set();
+    const invoiceNotes = new Set();
+    const itemByProductAndType = new Map();
+    rows.forEach((row, index) => {
+      const value = keys => {
+        for (const key of Object.keys(row)) {
+          if (keys.includes(normalizeKey(key))) return row[key];
+        }
+        return '';
+      };
+      const barcode = String(value(['barcode', 'barkode', 'barcodeno']) || '').trim();
+      const code = String(value(['kodeinternal', 'kode', 'kodebarang', 'sku']) || '').trim();
+      const name = String(value(['produk', 'namaproduk', 'nama', 'namabarang', 'product', 'productname', 'itemname']) || '').trim();
+      const category = String(value(['kategori', 'category']) || '').trim();
+      const sourceUnit = String(value(['satuan', 'unit', 'kemasan']) || '').trim();
+      const rawQty = value(['jumlahmasuk', 'qtymasuk', 'qty', 'quantity', 'jumlah']);
+      const qty = Number(rawQty);
+      const rawType = normalizeKey(value(['jenisstok', 'stocktype', 'tipe', 'jenis']));
+      const rawBuyPrice = value(['hargabelipereceran', 'hargasatuan', 'hargabeli', 'buyprice', 'modal']);
+      const buyPriceColumn = Object.keys(row).some(key => normalizeKey(key) === 'hargasatuan');
+      const buyPrice = rawBuyPrice === '' ? null : Number(rawBuyPrice);
+      const sourceRow = Number(value(['barissumber', 'sourcerow']));
+      const rowNumber = sourceRow > 0 ? sourceRow : index + 2;
+
+      if (!barcode && !code && !normalizeName(name)) {
+        if (Object.values(row).some(cell => String(cell || '').trim() !== '')) {
+          result.errors.push(`Baris ${rowNumber}: Barcode, Kode Internal, atau Nama Produk wajib diisi.`);
+        }
+        return;
+      }
+      if (normalizeKey(category).includes('operasional')) {
+        result.errors.push(`Baris ${rowNumber}: Kategori "${category}" dilewati karena bukan barang stok.`);
+        return;
+      }
+      if (!Number.isInteger(qty) || qty <= 0) {
+        result.errors.push(`Baris ${rowNumber}: Jumlah Masuk harus berupa bilangan bulat lebih dari 0.`);
+        return;
+      }
+      if (buyPrice !== null && (!Number.isFinite(buyPrice) || buyPrice < 0)) {
+        result.errors.push(`Baris ${rowNumber}: Harga Beli harus berupa angka 0 atau lebih.`);
+        return;
+      }
+
+      const nameKey = normalizeName(name);
+      const nameMatch = nameKey
+        ? products.find(product => normalizeName(product.name) === nameKey) || null
+        : null;
+      const barcodeMatch = barcode ? productByBarcode.get(barcode.toLowerCase()) || null : null;
+      const codeMatch = code ? productByCode.get(code.toLowerCase()) || null : null;
+      const matches = [nameMatch, barcodeMatch, codeMatch].filter(Boolean);
+      const matched = matches[0] || null;
+      if (matches.some(product => product.id !== matched.id)) {
+        result.errors.push(`Baris ${rowNumber}: Identitas produk cocok dengan produk yang berbeda.`);
+        return;
+      }
+      if (!matched) {
+        result.errors.push(`Baris ${rowNumber}: Produk "${name || barcode || code}" tidak ditemukan.`);
+        return;
+      }
+
+      let stockType = null;
+      if (rawType && ['grosir', 'wholesale', 'dus', 'karton', 'pack'].includes(rawType)) {
+        stockType = 'WHOLESALE';
+      } else if (rawType && ['ecer', 'eceran', 'retail', 'pcs', 'satuan'].includes(rawType)) {
+        stockType = 'RETAIL';
+      } else if (rawType) {
+        result.errors.push(`Baris ${rowNumber}: Jenis Stok harus Eceran atau Grosir.`);
+        return;
+      } else if (sourceUnit) {
+        const unitKey = normalizeUnit(sourceUnit);
+        const retailUnitKey = normalizeUnit(matched.unit || 'Pcs');
+        const wholesaleUnitKey = normalizeUnit(matched.wholesaleUnit || 'Grosir');
+        if (unitKey === wholesaleUnitKey && unitKey !== retailUnitKey) {
+          stockType = 'WHOLESALE';
+        } else if (unitKey === retailUnitKey) {
+          stockType = 'RETAIL';
+        } else {
+          result.errors.push(`Baris ${rowNumber}: Satuan "${sourceUnit}" tidak cocok dengan satuan eceran/grosir produk "${matched.name}".`);
+          return;
+        }
+      } else {
+        stockType = 'RETAIL';
+      }
+
+      const wholesaleUnitQty = Math.max(1, Number(matched.wholesaleUnitQty) || 1);
+      const normalizedBuyPrice = buyPrice === null
+        ? Number(matched.buyPrice) || 0
+        : buyPriceColumn && stockType === 'WHOLESALE'
+          ? buyPrice / wholesaleUnitQty
+          : buyPrice;
+      const itemKey = `${matched.id}:${stockType}`;
+      const existingItem = itemByProductAndType.get(itemKey);
+
+      if (existingItem) {
+        const combinedQty = existingItem.qty + qty;
+        existingItem.buyPrice = ((existingItem.qty * existingItem.buyPrice) + (qty * normalizedBuyPrice)) / combinedQty;
+        existingItem.qty = combinedQty;
+      } else {
+        const item = {
+          productId: matched.id,
+          name: matched.name,
+          barcode: matched.barcode || '',
+          code: matched.code || '',
+          currentStock: Number(matched.stock) || 0,
+          currentWholesaleStock: Number(matched.wholesaleStock) || 0,
+          wholesaleUnit: matched.wholesaleUnit || 'Grosir',
+          wholesaleUnitQty,
+          unit: matched.unit || 'Pcs',
+          stockType,
+          qty,
+          buyPrice: normalizedBuyPrice
+        };
+        result.items.push(item);
+        itemByProductAndType.set(itemKey, item);
+      }
+
+      const rowSupplier = String(value(['supplier', 'namasupplier']) || '').trim();
+      const rowInvoiceNote = String(value(['nofakturcatatan', 'nofaktur', 'invoice', 'invoicenote']) || '').trim();
+      if (rowSupplier) suppliers.add(rowSupplier);
+      if (rowInvoiceNote) invoiceNotes.add(rowInvoiceNote);
+    });
+
+    result.supplier = suppliers.size > 1 ? `Beragam (${suppliers.size} supplier)` : [...suppliers][0] || '';
+    result.invoiceNote = invoiceNotes.size > 1 ? `Rekap nota (${invoiceNotes.size} transaksi)` : [...invoiceNotes][0] || '';
+    return result;
+  },
+
+  renderRestockImportReport(report) {
+    const container = document.getElementById('restockImportReport');
+    if (!container) return;
+    const errors = report.errors.map(error =>
+      `<li>${App.escapeHtml(error)}</li>`
+    ).join('');
+    container.innerHTML = `
+      <strong>Hasil import: ${report.items.length} baris siap digunakan, ${report.errors.length} baris dilewati.</strong>
+      ${errors ? `<details class="mt-1"><summary>Lihat rincian baris yang dilewati</summary><ul>${errors}</ul></details>` : ''}
+    `;
+    container.style.display = 'block';
+    container.className = `text-xs mb-3 ${report.errors.length ? 'text-warning' : 'text-emerald'}`;
+  },
+
   // -------------------------------------------------------------
   // EXCEL EXPORTS
   // -------------------------------------------------------------
+
+  downloadRestockTemplate() {
+    if (!window.XLSX) {
+      App.showToast('SheetJS belum siap.', 'error');
+      return;
+    }
+
+    const template = [{
+      'Barcode': '',
+      'Kode_Internal': '',
+      'Nama_Produk': '',
+      'Jenis_Stok': '',
+      'Jumlah_Masuk': '',
+      'Harga_Beli_per_Eceran': '',
+      'Supplier': '',
+      'No_Faktur_Catatan': ''
+    }];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(template), 'Template_Import');
+    XLSX.writeFile(workbook, 'Template_Import_Restock.xlsx');
+    App.showToast('Template import restock berhasil diunduh.', 'success');
+  },
 
   exportProductsExcel() {
     if (!window.XLSX) {
@@ -497,6 +792,8 @@ const ExcelService = {
         const qty = Number(item.qty) || 0;
         const buyPrice = Number(item.buyPrice) || 0;
         return {
+          'Barcode': item.barcode || '',
+          'Kode_Internal': item.code || '',
           'Produk': item.name,
           'Jenis_Stok': item.stockType === 'WHOLESALE' ? 'Grosir' : 'Eceran',
           'Jumlah_Masuk': qty,

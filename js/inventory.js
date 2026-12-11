@@ -93,7 +93,7 @@ const Inventory = {
     const product = State.products.find(p => p.id === productId);
     if (!product) return;
 
-    const existing = this.restockItems.find(it => it.productId === product.id);
+    const existing = this.restockItems.find(it => it.productId === product.id && it.stockType === 'RETAIL');
     if (existing) {
       existing.qty += 1;
     } else {
@@ -167,7 +167,7 @@ const Inventory = {
           <td class="font-medium">${App.escapeHtml(item.name)}</td>
           <td><span class="stock-badge stock-safe">Eceran ${item.currentStock} ${item.unit}</span><div class="text-xs text-muted">Grosir ${item.currentWholesaleStock} ${item.wholesaleUnit}</div></td>
           <td style="width: 120px;">
-            <select class="form-control form-control-sm" onchange="Inventory.updateRestockStockType(${item.productId}, this.value)">
+            <select class="form-control form-control-sm" onchange="Inventory.updateRestockStockType(${item.productId}, this.value, '${item.stockType}')">
               <option value="RETAIL" ${!isWholesale ? 'selected' : ''}>Eceran</option>
               <option value="WHOLESALE" ${isWholesale ? 'selected' : ''}>Grosir</option>
             </select>
@@ -176,18 +176,18 @@ const Inventory = {
             <input type="number" min="1" step="1" class="form-control form-control-sm text-center"
               value="${item.qty}" 
               aria-label="Jumlah ${App.escapeHtml(stockUnit)}"
-              onchange="Inventory.updateRestockQty(${item.productId}, this.value)">
+              onchange="Inventory.updateRestockQty(${item.productId}, this.value, '${item.stockType}')">
             <span class="text-xs text-muted">${App.escapeHtml(stockUnit)} (${isWholesale ? `${item.wholesaleUnitQty} ${App.escapeHtml(item.unit)}/${App.escapeHtml(item.wholesaleUnit)}` : App.escapeHtml(item.unit)})</span>
           </td>
           <td style="width: 160px;">
             <input type="number" min="0" class="form-control form-control-sm" 
               value="${item.buyPrice}" 
-              onchange="Inventory.updateRestockBuyPrice(${item.productId}, this.value)">
+              onchange="Inventory.updateRestockBuyPrice(${item.productId}, this.value, '${item.stockType}')">
             <span class="text-xs text-muted">per ${App.escapeHtml(item.unit)}</span>
           </td>
           <td class="font-semibold text-emerald">${App.formatRupiah(subtotal)}</td>
           <td class="text-right">
-            <button type="button" class="btn-action delete" onclick="Inventory.removeRestockItem(${item.productId})">
+            <button type="button" class="btn-action delete" onclick="Inventory.removeRestockItem(${item.productId}, '${item.stockType}')">
               &times; Hapus
             </button>
           </td>
@@ -196,34 +196,45 @@ const Inventory = {
     }).join('');
   },
 
-  updateRestockQty(productId, val) {
-    const item = this.restockItems.find(it => it.productId === productId);
+  updateRestockQty(productId, val, stockType = 'RETAIL') {
+    const item = this.restockItems.find(it => it.productId === productId && it.stockType === stockType);
     if (!item) return;
     const qty = Math.floor(Number(val) || 0);
     if (qty <= 0) {
-      this.removeRestockItem(productId);
+      this.removeRestockItem(productId, stockType);
     } else {
       item.qty = qty;
       this.renderRestockTable();
     }
   },
 
-  updateRestockBuyPrice(productId, val) {
-    const item = this.restockItems.find(it => it.productId === productId);
+  updateRestockBuyPrice(productId, val, stockType = 'RETAIL') {
+    const item = this.restockItems.find(it => it.productId === productId && it.stockType === stockType);
     if (!item) return;
     item.buyPrice = Math.max(0, Number(val) || 0);
     this.renderRestockTable();
   },
 
-  updateRestockStockType(productId, stockType) {
-    const item = this.restockItems.find(it => it.productId === productId);
+  updateRestockStockType(productId, stockType, previousStockType = 'RETAIL') {
+    const item = this.restockItems.find(it => it.productId === productId && it.stockType === previousStockType);
     if (!item) return;
-    item.stockType = stockType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
+    const nextStockType = stockType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
+    const existing = this.restockItems.find(it =>
+      it.productId === productId && it.stockType === nextStockType && it !== item
+    );
+    if (existing) {
+      App.showToast('Produk sudah ada untuk jenis stok tersebut. Hapus salah satu baris terlebih dahulu.', 'warning');
+      this.renderRestockTable();
+      return;
+    }
+    item.stockType = nextStockType;
     this.renderRestockTable();
   },
 
-  removeRestockItem(productId) {
-    this.restockItems = this.restockItems.filter(it => it.productId !== productId);
+  removeRestockItem(productId, stockType = 'RETAIL') {
+    this.restockItems = this.restockItems.filter(it =>
+      it.productId !== productId || it.stockType !== stockType
+    );
     this.renderRestockTable();
   },
 

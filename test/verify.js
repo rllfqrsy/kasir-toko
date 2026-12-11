@@ -327,11 +327,11 @@ for (let i = 1; i <= 350; i++) {
       Min_Stok: 10
     });
   } else {
-    // Invalid rows (no barcode AND no internal code) -> MUST BE REJECTED
+    // Product names remain the required unique identifier.
     testProducts.push({
       Barcode: '',
       Kode_Internal: '',
-      Nama_Produk: `Barang Tanpa Identitas ${i}`,
+      Nama_Produk: i === 350 ? 'Barang Tanpa Identitas 341' : `Barang Tanpa Identitas ${i}`,
       Kategori: 'Lainnya',
       Satuan: 'Pcs',
       Harga_Beli: 1000,
@@ -359,19 +359,20 @@ console.log(`  ✓ Read back ${readRows.length} rows.`);
 
 let validCount = 0;
 let rejectedCount = 0;
+const seenNames = new Set();
 readRows.forEach((r, idx) => {
-  const barcode = (r.Barcode || '').trim();
-  const code = (r.Kode_Internal || '').trim();
-  if (!barcode && !code) {
+  const name = (r.Nama_Produk || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!name || seenNames.has(name)) {
     rejectedCount++;
   } else {
+    seenNames.add(name);
     validCount++;
   }
 });
 
-console.log(`  ✓ Valid products: ${validCount} (Expected: 340)`);
-console.log(`  ✓ Rejected products: ${rejectedCount} (Expected: 10)`);
-if (validCount !== 340 || rejectedCount !== 10) {
+console.log(`  ✓ Valid products: ${validCount} (Expected: 349, including products without codes)`);
+console.log(`  ✓ Rejected products: ${rejectedCount} (Expected: 1 duplicate name)`);
+if (validCount !== 349 || rejectedCount !== 1) {
   console.error('Mismatch in validation logic!');
   process.exit(1);
 }
@@ -429,6 +430,267 @@ vm.runInNewContext(
   dbSandbox,
   { filename: 'js/db.js' }
 );
+dbSandbox.DB.getAllProducts = async () => [{ id: 1, name: 'Beras 1 Kg', stock: 7 }];
+const noCodeProduct = await dbSandbox.DB.validateProductIdentity({ name: 'Minyak Goreng' });
+let duplicateNameRejected = false;
+try {
+  await dbSandbox.DB.validateProductIdentity({ name: '  beras   1 kg ' });
+} catch (error) {
+  duplicateNameRejected = /Nama produk/.test(error.message);
+}
+if (noCodeProduct.barcode !== '' || noCodeProduct.code !== '' || !duplicateNameRejected) {
+  console.error('Product name and optional-identity validation mismatch:', { noCodeProduct, duplicateNameRejected });
+  process.exit(1);
+}
+console.log('  ✓ Products can be validated without a barcode or internal code.');
+console.log('  ✓ Product names are unique regardless of capitalization or repeated spaces.');
+
+const savedImportProducts = [];
+dbSandbox.DB.getDB = async () => ({
+  transaction() {
+    const tx = {
+      objectStore(name) {
+        if (name === 'products') {
+          return {
+            add(product) {
+              savedImportProducts.push(product);
+              const request = {};
+              Object.defineProperty(request, 'onsuccess', {
+                set(handler) {
+                  handler({ target: { result: 2 } });
+                }
+              });
+              return request;
+            },
+            put(product) {
+              savedImportProducts.push(product);
+            }
+          };
+        }
+        return { add() {} };
+      }
+    };
+    queueMicrotask(() => tx.oncomplete());
+    return tx;
+  }
+});
+dbSandbox.DB.queueProductSync = () => {};
+const batchImportReport = await dbSandbox.DB.batchImportProducts([
+  { name: 'Minyak Tanpa Kode', stock: 3 },
+  { name: 'BERAS 1 KG', stock: 100 },
+  { name: ' minyak   tanpa kode ', stock: 5 }
+]);
+const importedProductWithoutCode = savedImportProducts.find(product => product.name === 'Minyak Tanpa Kode');
+const updatedProductByName = savedImportProducts.find(product => product.name === 'BERAS 1 KG');
+if (
+  batchImportReport.added !== 1 ||
+  batchImportReport.updated !== 1 ||
+  batchImportReport.skipped !== 1 ||
+  importedProductWithoutCode?.barcode !== '' ||
+  importedProductWithoutCode?.code !== '' ||
+  updatedProductByName?.stock !== 7
+) {
+  console.error('Product import name matching mismatch:', { batchImportReport, savedImportProducts });
+  process.exit(1);
+}
+console.log('  ✓ Excel import accepts products without codes, matches existing names, and rejects duplicate names.');
+
+const excelPreviewSandbox = {
+  DB: dbSandbox.DB,
+  document: { getElementById: () => null },
+  App: {},
+  console
+};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/excel.js'), 'utf8')}\nglobalThis.ExcelService = ExcelService;`,
+  excelPreviewSandbox,
+  { filename: 'js/excel.js' }
+);
+await excelPreviewSandbox.ExcelService.processRawRowsForPreview([
+  { Nama_Produk: 'Telur Curah' },
+  { Nama_Produk: ' telur   curah ' },
+  { Nama_Produk: '' }
+]);
+if (
+  excelPreviewSandbox.ExcelService.previewData[0].status !== 'NEW' ||
+  excelPreviewSandbox.ExcelService.previewData[1].status !== 'INVALID' ||
+  excelPreviewSandbox.ExcelService.previewData[2].status !== 'INVALID'
+) {
+  console.error('Excel preview identity validation mismatch:', excelPreviewSandbox.ExcelService.previewData);
+  process.exit(1);
+}
+console.log('  ✓ Excel preview accepts missing identifiers and rejects missing or duplicate names.');
+
+console.log('\n=== TEST 3C.1: Restock Excel Import Parsing ===');
+const restockImportSandbox = {
+  State: {
+    products: [{
+      id: 21,
+      barcode: '899001',
+      code: 'BRG-01',
+      name: 'Produk Uji',
+      stock: 8,
+      wholesaleStock: 2,
+      wholesaleUnit: 'Dus',
+      wholesaleUnitQty: 12,
+      unit: 'Pcs',
+      buyPrice: 125
+    }]
+  },
+  DB: {
+    _normalizeProductName: value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase()
+  },
+  document: { getElementById: () => null },
+  App: { escapeHtml: value => String(value) },
+  console
+};
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/excel.js'), 'utf8')}\nglobalThis.ExcelService = ExcelService;`,
+  restockImportSandbox,
+  { filename: 'js/excel.js' }
+);
+const restockImportReport = restockImportSandbox.ExcelService.parseRestockImportRows([
+  {
+    Barcode: '899001',
+    Kode_Internal: 'BRG-01',
+    Produk: 'Produk Uji',
+    Jenis_Stok: 'Grosir',
+    Jumlah_Masuk: 3,
+    Harga_Beli_per_Eceran: 140,
+    Supplier: 'Supplier Uji',
+    No_Faktur_Catatan: 'INV-01'
+  },
+  { Nama_Produk: 'Produk Tidak Ada', Jenis_Stok: 'Eceran', Jumlah_Masuk: 1 },
+  { Nama_Produk: 'Produk Uji', Jenis_Stok: 'Eceran', Jumlah_Masuk: 0 }
+]);
+if (
+  restockImportReport.items.length !== 1 ||
+  restockImportReport.items[0].productId !== 21 ||
+  restockImportReport.items[0].stockType !== 'WHOLESALE' ||
+  restockImportReport.items[0].qty !== 3 ||
+  restockImportReport.items[0].buyPrice !== 140 ||
+  restockImportReport.supplier !== 'Supplier Uji' ||
+  restockImportReport.invoiceNote !== 'INV-01' ||
+  restockImportReport.errors.length !== 2
+) {
+  console.error('Restock import parsing mismatch:', restockImportReport);
+  process.exit(1);
+}
+console.log('  ✓ Restock import matches products, parses wholesale quantities and prices, and reports invalid rows.');
+
+const invoiceProducts = restockImportSandbox.State.products;
+invoiceProducts.push(
+  {
+    id: 22, name: 'Rockstar Kretek 16', unit: 'Pack', wholesaleUnit: 'Slop',
+    wholesaleUnitQty: 10, stock: 3, wholesaleStock: 1, buyPrice: 9000
+  },
+  {
+    id: 23, name: 'Camel Yellow', unit: 'Pack', wholesaleUnit: 'Slop',
+    wholesaleUnitQty: 10, stock: 4, wholesaleStock: 0, buyPrice: 31900
+  }
+);
+const invoiceReport = restockImportSandbox.ExcelService.parseRestockInvoiceRows([
+  ['', '', 'RINCIAN NOTA BELANJA HARIAN TOKO — DESEMBER 2026'],
+  ['', 'NOTA BELANJA HARI KE-1 (01/12/2026)', '', '', 'Supplier/Toko: Toko Uji'],
+  ['', 'No', 'Kategori', 'Nama Barang', 'Qty', 'Satuan', 'Harga Satuan', 'Subtotal'],
+  ['', 1, 'Rokok', 'Rockstar Kretek 16', 1, 'Pack', 9000, 9000],
+  ['', 2, 'Rokok', 'Rockstar Kretek 16', 1, 'Pack', 9000, 9000],
+  ['', 3, 'Rokok', 'Camel Yellow', 2, 'Pack', 31900, 63800],
+  ['', 4, 'Operasional', 'Listrik Toko', 1, 'Transaksi', 203000, 203000],
+  ['', '', 'TOTAL NOTA HARI KE-1'],
+  ['', 'NOTA BELANJA HARI KE-2 (02/12/2026)'],
+  ['', 'No', 'Kategori', 'Nama Barang', 'Qty', 'Satuan', 'Harga Satuan', 'Subtotal'],
+  ['', 1, 'Rokok', 'Camel Yellow', 1, 'Slop', 220500, 220500]
+]);
+const importedCigaretteStock = invoiceReport.items.find(item => item.productId === 22);
+const importedCamelRetail = invoiceReport.items.find(item => item.productId === 23 && item.stockType === 'RETAIL');
+const importedWholeSaleSlop = invoiceReport.items.find(item => item.productId === 23 && item.stockType === 'WHOLESALE');
+if (
+  invoiceReport.items.length !== 3 ||
+  importedCigaretteStock?.qty !== 2 ||
+  importedCigaretteStock?.stockType !== 'RETAIL' ||
+  importedCamelRetail?.qty !== 2 ||
+  importedWholeSaleSlop?.qty !== 1 ||
+  importedWholeSaleSlop?.buyPrice !== 22050 ||
+  invoiceReport.errors.length !== 1 ||
+  !invoiceReport.errors[0].includes('bukan barang stok') ||
+  invoiceReport.supplier !== 'Toko Uji' ||
+  invoiceReport.invoiceNote !== 'Rekap nota (2 transaksi)'
+) {
+  console.error('Restock invoice worksheet parsing mismatch:', invoiceReport);
+  process.exit(1);
+}
+console.log('  ✓ Daily invoice blocks combine duplicates and allow the same product in retail and wholesale units.');
+
+console.log('\n=== TEST 3C.2: Restock Saves Both Stock Tiers ===');
+const restockDbSandbox = { console };
+vm.runInNewContext(
+  `${fs.readFileSync(path.join(__dirname, '..', 'js/db.js'), 'utf8')}\nglobalThis.DB = DB;`,
+  restockDbSandbox,
+  { filename: 'js/db.js' }
+);
+let savedRestockProduct = {
+  id: 21,
+  name: 'Produk Uji',
+  stock: 5,
+  wholesaleStock: 3,
+  unit: 'Pcs',
+  wholesaleUnit: 'Dus',
+  prices: [{ buyPrice: 100 }, { buyPrice: 0 }, { buyPrice: 0 }]
+};
+const savedRestockLogs = [];
+restockDbSandbox.DB.getDB = async () => ({
+  transaction() {
+    const tx = {
+      objectStore(name) {
+        if (name === 'products') {
+          return {
+            get() {
+              const request = {};
+              Object.defineProperty(request, 'onsuccess', {
+                set(handler) {
+                  queueMicrotask(() => {
+                    request.result = {
+                      ...savedRestockProduct,
+                      prices: savedRestockProduct.prices.map(price => ({ ...price }))
+                    };
+                    handler({ target: request });
+                  });
+                }
+              });
+              return request;
+            },
+            put(product) {
+              savedRestockProduct = product;
+            }
+          };
+        }
+        return { add(log) { savedRestockLogs.push(log); } };
+      }
+    };
+    Object.defineProperty(tx, 'oncomplete', { set(handler) { setTimeout(handler, 0); } });
+    return tx;
+  }
+});
+restockDbSandbox.DB.queueProductSync = () => {};
+await restockDbSandbox.DB.processRestock({
+  items: [
+    { productId: 21, qty: 2, stockType: 'RETAIL', buyPrice: 110 },
+    { productId: 21, qty: 1, stockType: 'WHOLESALE', buyPrice: 110 }
+  ]
+});
+if (
+  savedRestockProduct.stock !== 7 ||
+  savedRestockProduct.wholesaleStock !== 4 ||
+  savedRestockLogs.length !== 2 ||
+  savedRestockLogs[1].stockType !== 'WHOLESALE' ||
+  savedRestockLogs[1].unit !== 'Dus'
+) {
+  console.error('Restock tier update mismatch:', { savedRestockProduct, savedRestockLogs });
+  process.exit(1);
+}
+console.log('  ✓ Saving imported retail and wholesale quantities updates and logs each matching stock tier.');
+
 const refillPlan = dbSandbox.DB.planRetailStock({
   stock: 6,
   minStock: 5,
