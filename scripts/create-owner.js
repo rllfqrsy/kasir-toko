@@ -1,7 +1,7 @@
 /**
  * Buat akun Owner langsung via Supabase Auth Admin API + insert ke store_users.
  * Tidak butuh bootstrap-owner edge function.
- * 
+ *
  * Jalankan: node scripts/create-owner.js
  */
 
